@@ -15,6 +15,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Forms;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
+using LibVLCSharp.Shared.Structures;
 using LibVLCSharp.WPF;
 using RemotePlay.Helpers;
 using RemotePlay.VideoPlayer.Ipc;
@@ -1083,6 +1084,118 @@ public partial class MainWindow : Window
         }, DispatcherPriority.ApplicationIdle);
     }
 
+    private async Task<StatusResponse> BuildStatusResponseAsync(StatusRequestCommand request)
+    {
+        return await Dispatcher.InvokeAsync(() =>
+        {
+            var player = _mediaPlayer;
+            var hasActiveMedia = player is not null
+                && player.Media is not null
+                && player.State is not VLCState.Stopped
+                                    and not VLCState.NothingSpecial
+                                    and not VLCState.Ended
+                                    and not VLCState.Error;
+            var audioTracks = hasActiveMedia
+                ? BuildStatusTrackOptions(player!.AudioTrackDescription, includeOffTrack: false)
+                : [];
+            var subtitleTracks = hasActiveMedia
+                ? BuildStatusTrackOptions(player!.SpuDescription, includeOffTrack: true)
+                : [];
+            var currentAudioTrack = hasActiveMedia ? player!.AudioTrack : _lastAudioTrackId;
+            var currentSubtitleTrack = hasActiveMedia ? player!.Spu : _lastSubtitleTrackId;
+            if (currentAudioTrack is >= 0)
+                _lastAudioTrackId = currentAudioTrack;
+            if (currentSubtitleTrack is >= 0)
+                _lastSubtitleTrackId = currentSubtitleTrack;
+
+            return new StatusResponse
+            {
+                MessageType = nameof(StatusResponse),
+                RequestId = request.MessageId,
+                IsPlaying = player?.IsPlaying ?? false,
+                IsPaused = _isPaused,
+                IsLiveTv = _activePlayCommand?.IsLiveTv == true,
+                PositionSeconds = GetPositionSeconds(),
+                DurationSeconds = GetDurationSeconds(),
+                CurrentFilePath = _currentFilePath,
+                HasSubtitles = _hasSubtitles || subtitleTracks.Any(track => track.Id >= 0),
+                CurrentAudioTrack = currentAudioTrack,
+                CurrentSubtitleTrack = currentSubtitleTrack,
+                AudioTracks = audioTracks,
+                SubtitleTracks = subtitleTracks,
+                PlayerState = player?.State.ToString() ?? "Unknown",
+                LastError = System.Threading.Volatile.Read(ref _lastPlaybackError)
+            };
+        }, DispatcherPriority.Send).Task.ConfigureAwait(false);
+    }
+
+    private static PlayerTrackOption[] BuildStatusTrackOptions(
+        System.Collections.Generic.IEnumerable<TrackDescription>? tracks,
+        bool includeOffTrack)
+    {
+        if (tracks is null)
+            return includeOffTrack ? [new PlayerTrackOption(-1, "Off")] : [];
+
+        var options = tracks
+            .Where(track => includeOffTrack || track.Id >= 0)
+            .Select(track => new PlayerTrackOption(
+                track.Id,
+                includeOffTrack && track.Id == -1
+                    ? "Off"
+                    : string.IsNullOrWhiteSpace(track.Name) ? $"Track {track.Id}" : track.Name))
+            .GroupBy(track => track.Id)
+            .Select(group => group.First())
+            .OrderBy(track => track.Id)
+            .ToList();
+
+        if (includeOffTrack && options.All(track => track.Id != -1))
+            options.Insert(0, new PlayerTrackOption(-1, "Off"));
+
+        return options.ToArray();
+    }
+
+    private async Task<AcknowledgmentResponse> ApplySubtitleTrackCommandAsync(SetSubtitleTrackCommand command)
+    {
+        try
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                var player = _mediaPlayer;
+                if (player?.Media is null)
+                    throw new InvalidOperationException("Cannot select a subtitle track when no media is loaded.");
+                if (command.TrackId < -1)
+                    throw new ArgumentOutOfRangeException(nameof(command.TrackId), command.TrackId, "Invalid subtitle track ID.");
+
+                var tracks = player.SpuDescription;
+                if (command.TrackId >= 0 && (tracks is null || !tracks.Any(track => track.Id == command.TrackId)))
+                    throw new ArgumentOutOfRangeException(nameof(command.TrackId), command.TrackId, "The subtitle track is not available.");
+                if (!player.SetSpu(command.TrackId))
+                    throw new InvalidOperationException($"LibVLC rejected subtitle track {command.TrackId}.");
+
+                _lastSubtitleTrackId = command.TrackId;
+                _subtitlesEnabled = command.TrackId != -1;
+            }, DispatcherPriority.Send).Task.ConfigureAwait(false);
+
+            return new AcknowledgmentResponse
+            {
+                MessageType = nameof(AcknowledgmentResponse),
+                RequestId = command.MessageId,
+                Success = true
+            };
+        }
+        catch (Exception ex)
+        {
+            PlayerDiagnostics.Error("Failed to apply subtitle track", ex);
+            return new AcknowledgmentResponse
+            {
+                MessageType = nameof(AcknowledgmentResponse),
+                RequestId = command.MessageId,
+                Success = false,
+                ErrorMessage = ex.Message
+            };
+        }
+    }
+
     private async Task<IpcMessage?> HandleIpcMessageAsync(IpcMessage message)
     {
         try
@@ -1104,22 +1217,7 @@ public partial class MainWindow : Window
             // UI thread via BeginInvoke and return an ACK immediately so the pipe loop stays unblocked.
             IpcMessage response = message switch
             {
-                StatusRequestCommand status => new StatusResponse
-                {
-                    MessageType = nameof(StatusResponse),
-                    RequestId = status.MessageId,
-                    IsPlaying = _mediaPlayer?.IsPlaying ?? false,
-                    IsPaused = _isPaused,
-                    IsLiveTv = _activePlayCommand?.IsLiveTv == true,
-                    PositionSeconds = GetPositionSeconds(),
-                    DurationSeconds = GetDurationSeconds(),
-                    CurrentFilePath = _currentFilePath,
-                    HasSubtitles = _hasSubtitles,
-                    CurrentAudioTrack = _lastAudioTrackId,
-                    CurrentSubtitleTrack = _lastSubtitleTrackId,
-                    PlayerState = _mediaPlayer?.State.ToString() ?? "Unknown",
-                    LastError = System.Threading.Volatile.Read(ref _lastPlaybackError)
-                },
+                StatusRequestCommand status => await BuildStatusResponseAsync(status),
 
                 PlayCommand play => DispatchPlay(play),
                 BringToFrontCommand bring => DispatchAction(() =>
@@ -1147,7 +1245,7 @@ public partial class MainWindow : Window
                 SetPlaybackSpeedCommand speed => DispatchAction(() => { _playbackSpeed = speed.PlaybackSpeed; _mediaPlayer?.SetRate((float)_playbackSpeed); }, message.MessageId),
                 SetSubtitlesEnabledCommand subs => DispatchAction(() => { _subtitlesEnabled = subs.Enabled; _mediaPlayer?.SetSpu(subs.Enabled ? 0 : -1); }, message.MessageId),
                 SetAudioTrackCommand audio => DispatchAction(() => { _lastAudioTrackId = audio.TrackId; _mediaPlayer?.SetAudioTrack(audio.TrackId); }, message.MessageId),
-                SetSubtitleTrackCommand subtitle => DispatchAction(() => { _lastSubtitleTrackId = subtitle.TrackId; _mediaPlayer?.SetSpu(subtitle.TrackId); }, message.MessageId),
+                SetSubtitleTrackCommand subtitle => await ApplySubtitleTrackCommandAsync(subtitle),
                 ShutdownCommand => DispatchAction(() => System.Windows.Application.Current.Shutdown(), message.MessageId),
 
                 _ => new AcknowledgmentResponse
@@ -1408,6 +1506,49 @@ public partial class MainWindow : Window
             System.Threading.Volatile.Write(ref _lastPlaybackError, detail);
             PlayerDiagnostics.Error($"Play execution failed for {cmd.FilePath}", ex);
             Console.WriteLine($"[VideoPlayer] ExecutePlay error: {detail}");
+        }
+    }
+
+    private async Task RestorePlaybackPositionAsync(PlayCommand command)
+    {
+        const int pollingIntervalMilliseconds = 200;
+        const int timeoutMilliseconds = 30_000;
+        var deadline = Environment.TickCount64 + timeoutMilliseconds;
+
+        try
+        {
+            while (Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(pollingIntervalMilliseconds);
+
+                if (!ReferenceEquals(_activePlayCommand, command)
+                    || System.Threading.Volatile.Read(ref _playbackStopRequested)
+                    || _mediaPlayer is null)
+                {
+                    return;
+                }
+
+                if (_mediaPlayer.State != VLCState.Playing
+                    || !_mediaPlayer.IsSeekable
+                    || GetDurationSeconds() <= 0)
+                {
+                    continue;
+                }
+
+                CommitSeek(command.StartPositionSeconds, "playback position restore");
+                return;
+            }
+
+            if (ReferenceEquals(_activePlayCommand, command)
+                && !System.Threading.Volatile.Read(ref _playbackStopRequested))
+            {
+                PlayerDiagnostics.Error(
+                    $"Could not restore playback position {command.StartPositionSeconds:0.##}s after media opened");
+            }
+        }
+        catch (Exception ex)
+        {
+            PlayerDiagnostics.Error("Playback position restore failed", ex);
         }
     }
 

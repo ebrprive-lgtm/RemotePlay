@@ -10,10 +10,48 @@ internal sealed partial class WebServer
 {
     private void RefreshLibraryIndexIfIdle()
     {
-        if (_lastIndexRefreshUtc is not null && DateTimeOffset.UtcNow - _lastIndexRefreshUtc.Value < TimeSpan.FromDays(1))
+        DateTimeOffset? lastIndexRefreshUtc;
+        lock (_libraryIndexGate)
+        {
+            if (_isIndexing)
+                return;
+            lastIndexRefreshUtc = _lastIndexRefreshUtc;
+        }
+
+        var nowLocal = DateTimeOffset.Now;
+        var lastRequestUtc = new DateTimeOffset(
+            Interlocked.Read(ref _lastRequestUtcTicks),
+            TimeSpan.Zero);
+        if (!IsAutomaticLibraryScanDue(nowLocal, lastRequestUtc, lastIndexRefreshUtc))
             return;
 
-        StartLibraryIndexRefresh(force: false);
+        if (_browserLocalPlaying || _callbacks.GetStatus().IsPlaying)
+            return;
+
+        Logger.Info("Scheduled overnight library scan starting after 30 minutes idle.");
+        StartLibraryIndexRefresh(force: true);
+    }
+
+    internal static bool IsAutomaticLibraryScanDue(
+        DateTimeOffset nowLocal,
+        DateTimeOffset lastRequestUtc,
+        DateTimeOffset? lastIndexRefreshUtc)
+    {
+        var timeOfDay = nowLocal.TimeOfDay;
+        if (timeOfDay < TimeSpan.FromHours(2)
+            || timeOfDay >= TimeSpan.FromHours(6)
+            || nowLocal - lastRequestUtc < TimeSpan.FromMinutes(30))
+        {
+            return false;
+        }
+
+        if (lastIndexRefreshUtc is not { } lastRefresh)
+            return true;
+
+        var lastRefreshLocal = lastRefresh.ToOffset(nowLocal.Offset);
+        return lastRefreshLocal.Date != nowLocal.Date
+            || lastRefreshLocal.TimeOfDay < TimeSpan.FromHours(2)
+            || lastRefreshLocal.TimeOfDay >= TimeSpan.FromHours(6);
     }
 
     private void StartLibraryIndexRefresh(bool force)
@@ -49,6 +87,7 @@ internal sealed partial class WebServer
                 NetworkShareHelper.EnsureConnected(_config.AllResolvedMoviesPaths, _config.NetworkShareCredentials);
 
                 var allFiles = new List<LibraryFile>();
+                _libraryTargetLookupCache.Clear();
 
                 foreach (var root in _config.AllResolvedMoviesPaths)
                 {
@@ -58,6 +97,7 @@ internal sealed partial class WebServer
                         continue;
                     }
 
+                    _libraryTargetLookupCache.WarmUp(root);
                     var rootFiles = EnumerateLibraryVideoFiles(root, _hiddenFolderNames, () => Interlocked.Increment(ref _scannedFolders))
                         .Select(f =>
                         {
@@ -72,7 +112,7 @@ internal sealed partial class WebServer
 
                     var linkFiles = rootFiles
                         .Where(RplinkHelper.IsRplinkFile)
-                        .Select(f => BuildLibraryFileForLink(root, f))
+                        .Select(f => BuildLibraryFileForLink(root, f, _libraryTargetLookupCache))
                         .Where(f => f is not null)
                         .Select(f => f!);
 
@@ -80,7 +120,7 @@ internal sealed partial class WebServer
                         .Where(RplinkHelper.IsRplinkFile)
                         .SelectMany(f =>
                         {
-                            var items = BuildLibraryFilesForFolderLink(root, f).ToList();
+                            var items = BuildLibraryFilesForFolderLink(root, f, _libraryTargetLookupCache).ToList();
                             if (items.Count > 0)
                                 Interlocked.Add(ref _scannedFiles, items.Count);
                             return items;
@@ -122,6 +162,319 @@ internal sealed partial class WebServer
                     _isIndexing = false;
             }
         });
+    }
+
+    private bool StartBrowseCatalogBuild(bool queueIfRunning = false)
+    {
+        lock (_browseCatalogBuildGate)
+            {
+                if (_browseCatalogBuildState.IsRunning)
+                {
+                    _browseCatalogBuildPending |= queueIfRunning;
+                    return false;
+                }
+
+                var startedUtc = DateTimeOffset.UtcNow;
+                _browseCatalogBuildState = new BrowseCatalogBuildState(
+                    IsRunning: true,
+                    StartedUtc: startedUtc,
+                    LastProgressUtc: startedUtc);
+                _browseCatalogBuildPending = false;
+            }
+
+        _ = Task.Run(BuildBrowseCatalog);
+        return true;
+    }
+
+    private object GetBrowseCatalogBuildStatus()
+        {
+            lock (_browseCatalogBuildGate)
+            {
+                var state = _browseCatalogBuildState;
+                return new
+                {
+                    isRunning = state.IsRunning,
+                    foldersScanned = state.FoldersScanned,
+                    entriesIndexed = state.EntriesIndexed,
+                    currentPath = state.CurrentPath,
+                    currentFolderEntriesRead = state.CurrentFolderEntriesRead,
+                    currentItem = state.CurrentItem,
+                    currentPathStartedUtc = state.CurrentPathStartedUtc,
+                    lastProgressUtc = state.LastProgressUtc,
+                    startedUtc = state.StartedUtc,
+                    completedUtc = state.CompletedUtc,
+                    lastError = state.LastError,
+                    hasCatalog = _browseCatalog.Value.HasCatalog,
+                };
+            }
+    }
+
+    private void BuildBrowseCatalog()
+    {
+            var scannedFolders = 0;
+            var indexedEntries = 0;
+            try
+            {
+                NetworkShareHelper.EnsureConnected(_config.AllResolvedMoviesPaths, _config.NetworkShareCredentials);
+                var scopes = ResolveBrowseCatalogScopes();
+                var existingScopes = scopes.Where(scope => scope.Exists).ToArray();
+                var catalog = _browseCatalog.Value;
+                if (scopes.Length == 0 || (existingScopes.Length == 0 && !catalog.HasCatalog))
+                    throw new DirectoryNotFoundException("No Genres or Actors folders were found under the configured movie roots.");
+
+                using var rebuild = catalog.BeginRebuild();
+                var visitedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var scope in existingScopes)
+                {
+                    IndexBrowseCatalogTree(
+                        scope.Path,
+                        scope.Path,
+                        rebuild,
+                        visitedDirectories,
+                        ref scannedFolders,
+                        ref indexedEntries);
+                }
+
+                rebuild.Commit();
+                Logger.Info(
+                    "BrowseCatalog",
+                    $"Bulk browse catalog build completed: scopes={existingScopes.Length}/{scopes.Length}, "
+                        + $"folders={scannedFolders}, entries={indexedEntries}.");
+                lock (_browseCatalogBuildGate)
+                {
+                    _browseCatalogBuildState = _browseCatalogBuildState with
+                    {
+                        IsRunning = false,
+                        FoldersScanned = scannedFolders,
+                        EntriesIndexed = indexedEntries,
+                        CurrentPath = string.Empty,
+                        CurrentFolderEntriesRead = 0,
+                        CurrentItem = string.Empty,
+                        CurrentPathStartedUtc = null,
+                        LastProgressUtc = DateTimeOffset.UtcNow,
+                        CompletedUtc = DateTimeOffset.UtcNow,
+                        LastError = string.Empty,
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("BrowseCatalog", "Bulk browse catalog build failed; the previous catalog was retained.", ex);
+                lock (_browseCatalogBuildGate)
+                {
+                    _browseCatalogBuildState = _browseCatalogBuildState with
+                    {
+                        IsRunning = false,
+                        FoldersScanned = scannedFolders,
+                        EntriesIndexed = indexedEntries,
+                        CurrentPath = string.Empty,
+                        CurrentFolderEntriesRead = 0,
+                        CurrentItem = string.Empty,
+                        CurrentPathStartedUtc = null,
+                        LastProgressUtc = DateTimeOffset.UtcNow,
+                        CompletedUtc = DateTimeOffset.UtcNow,
+                        LastError = ex.Message,
+                    };
+                }
+            }
+            finally
+            {
+                lock (_browseCatalogBuildGate)
+                {
+                    if (_browseCatalogBuildPending)
+                    {
+                        _browseCatalogBuildPending = false;
+                        _browseCatalogWatcherTimer.Change(TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+                    }
+                }
+            }
+    }
+
+    private (string Path, bool Exists)[] ResolveBrowseCatalogScopes()
+    {
+            var scopes = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (var configuredRoot in _config.AllResolvedMoviesPaths)
+            {
+                var normalizedRoot = Path.GetFullPath(configuredRoot);
+                if (!Directory.Exists(normalizedRoot))
+                    continue;
+
+                var rootName = Path.GetFileName(Path.TrimEndingDirectorySeparator(normalizedRoot));
+                var childNames = Directory.EnumerateDirectories(normalizedRoot)
+                    .Select(Path.GetFileName)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var folderName in new[] { "Genres", "Actors" })
+                {
+                    var isRoot = string.Equals(rootName, folderName, StringComparison.OrdinalIgnoreCase);
+                    var candidate = isRoot ? normalizedRoot : Path.Combine(normalizedRoot, folderName);
+                    var exists = isRoot || childNames.Contains(folderName);
+                    var fullPath = Path.GetFullPath(candidate);
+                    if (!scopes.TryGetValue(fullPath, out var previouslyExists) || exists)
+                        scopes[fullPath] = exists || previouslyExists;
+                }
+            }
+
+            return scopes
+                .OrderBy(scope => scope.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(scope => (scope.Key, scope.Value))
+                .ToArray();
+    }
+
+    private void IndexBrowseCatalogTree(
+        string scopeRoot,
+        string firstDirectory,
+        BrowseCatalog.Rebuild rebuild,
+        HashSet<string> visitedDirectories,
+        ref int scannedFolders,
+        ref int indexedEntries)
+    {
+            var pending = new Stack<string>();
+            pending.Push(firstDirectory);
+            var naturalComparer = _naturalComparer;
+
+            while (pending.Count > 0)
+            {
+                var directory = pending.Pop();
+                var normalizedDirectory = Path.GetFullPath(directory);
+                if (!visitedDirectories.Add(normalizedDirectory))
+                    continue;
+
+                var currentPathStartedUtc = DateTimeOffset.UtcNow;
+                var currentFolderEntriesRead = 0;
+                UpdateBrowseCatalogBuildProgress(
+                    scannedFolders,
+                    indexedEntries,
+                    directory,
+                    currentFolderEntriesRead,
+                    string.Empty,
+                    currentPathStartedUtc);
+
+                var visibleFolders = new List<BrowseCatalogEntry>();
+                foreach (var childDirectory in Directory.EnumerateDirectories(directory))
+                {
+                    currentFolderEntriesRead++;
+                    var folderName = Path.GetFileName(childDirectory);
+                    if (_hiddenFolderNames.Contains(folderName) || folderName.StartsWith('@'))
+                    {
+                        if (currentFolderEntriesRead % 25 == 0)
+                        {
+                            UpdateBrowseCatalogBuildProgress(
+                                scannedFolders,
+                                indexedEntries,
+                                directory,
+                                currentFolderEntriesRead,
+                                folderName,
+                                currentPathStartedUtc);
+                        }
+                        continue;
+                    }
+
+                    visibleFolders.Add(new BrowseCatalogEntry(
+                        BrowseCatalogEntryKind.Folder,
+                        folderName,
+                        childDirectory));
+                    pending.Push(childDirectory);
+                    if (currentFolderEntriesRead % 25 == 0)
+                    {
+                        UpdateBrowseCatalogBuildProgress(
+                            scannedFolders,
+                            indexedEntries,
+                            directory,
+                            currentFolderEntriesRead,
+                            folderName,
+                            currentPathStartedUtc);
+                    }
+                }
+
+                var files = new List<BrowseCatalogEntry>();
+                foreach (var file in Directory.EnumerateFiles(directory))
+                {
+                    currentFolderEntriesRead++;
+                    var fileName = Path.GetFileNameWithoutExtension(file);
+                    if (RplinkHelper.IsRplinkFile(file)
+                        || currentFolderEntriesRead % 25 == 0)
+                    {
+                        UpdateBrowseCatalogBuildProgress(
+                            scannedFolders,
+                            indexedEntries,
+                            directory,
+                            currentFolderEntriesRead,
+                            Path.GetFileName(file),
+                            currentPathStartedUtc);
+                    }
+
+                    if (WebPathHelpers.IsVideoFile(file, _videoExtensions))
+                    {
+                        files.Add(new BrowseCatalogEntry(
+                            BrowseCatalogEntryKind.File,
+                            fileName,
+                            file,
+                            SizeBytes: TryGetFileSize(new FileInfo(file))));
+                        continue;
+                    }
+
+                    if (!RplinkHelper.IsRplinkFile(file))
+                        continue;
+
+                    var inspection = RplinkHelper.InspectTarget(file, _libraryTargetLookupCache, scopeRoot);
+                    if (inspection.Status != RplinkHelper.RplinkTargetStatus.Resolved
+                        || inspection.ResolvedTarget is not { } targetPath)
+                        continue;
+
+                    if (Directory.Exists(targetPath))
+                    {
+                        visibleFolders.Add(new BrowseCatalogEntry(
+                            BrowseCatalogEntryKind.Folder,
+                            fileName,
+                            targetPath,
+                            IsLink: true,
+                            LinkSourcePath: file,
+                            VirtualPath: Path.Combine(directory, fileName)));
+                        if (WebPathHelpers.IsUnderRoot(targetPath, _config.ResolvedMoviesPath))
+                            pending.Push(targetPath);
+                        continue;
+                    }
+
+                    files.Add(new BrowseCatalogEntry(
+                        BrowseCatalogEntryKind.File,
+                        fileName,
+                        targetPath,
+                        IsLink: true,
+                        LinkSourcePath: file,
+                        SizeBytes: TryGetFileSize(new FileInfo(targetPath))));
+                }
+
+                var orderedEntries = visibleFolders
+                    .OrderBy(entry => entry.Name, naturalComparer)
+                    .Concat(files.OrderBy(entry => entry.Name, naturalComparer))
+                    .ToArray();
+                rebuild.ReplaceDirectory(directory, orderedEntries);
+                scannedFolders++;
+                indexedEntries += orderedEntries.Length;
+            }
+    }
+
+    private void UpdateBrowseCatalogBuildProgress(
+        int scannedFolders,
+        int indexedEntries,
+        string currentPath,
+        int currentFolderEntriesRead,
+        string currentItem,
+        DateTimeOffset currentPathStartedUtc)
+    {
+            lock (_browseCatalogBuildGate)
+            {
+                _browseCatalogBuildState = _browseCatalogBuildState with
+                {
+                    FoldersScanned = scannedFolders,
+                    EntriesIndexed = indexedEntries,
+                    CurrentPath = currentPath,
+                    CurrentFolderEntriesRead = currentFolderEntriesRead,
+                    CurrentItem = currentItem,
+                    CurrentPathStartedUtc = currentPathStartedUtc,
+                    LastProgressUtc = DateTimeOffset.UtcNow,
+                };
+            }
     }
 
     // How long a persisted music index is considered fresh before a background re-scan is run.
@@ -371,17 +724,25 @@ internal sealed partial class WebServer
     private static LibraryFile BuildLibraryFile(string root, string filePath) =>
         LibraryIndexHelpers.BuildLibraryFile(root, filePath);
 
-    private static LibraryFile? BuildLibraryFileForLink(string root, string rplinkPath) =>
-        LibraryIndexHelpers.BuildLibraryFileForLink(root, rplinkPath);
+    private static LibraryFile? BuildLibraryFileForLink(
+        string root,
+        string rplinkPath,
+        RplinkHelper.TargetLookupCache? targetLookupCache = null) =>
+        LibraryIndexHelpers.BuildLibraryFileForLink(root, rplinkPath, targetLookupCache);
 
     /// <summary>Enumerates all video files inside the target directory of a folder-type <c>.rplink</c>.
     /// Each yielded entry is tagged with <see cref="LibraryFile.IsLink"/> and
     /// <see cref="LibraryFile.LinkSourcePath"/> so all index-driven operations
     /// (search, thumbnail queue, favourites) work on the linked content.</summary>
-    private IEnumerable<LibraryFile> BuildLibraryFilesForFolderLink(string root, string rplinkPath)
+    private IEnumerable<LibraryFile> BuildLibraryFilesForFolderLink(
+        string root,
+        string rplinkPath,
+        RplinkHelper.TargetLookupCache? targetLookupCache = null)
     {
-        var targetDir = RplinkHelper.TryReadTarget(rplinkPath);
-        if (targetDir is null || !Directory.Exists(targetDir))
+        var inspection = RplinkHelper.InspectTarget(rplinkPath, targetLookupCache, root);
+        if (inspection.Status != RplinkHelper.RplinkTargetStatus.Resolved
+            || inspection.ResolvedTarget is not { } targetDir
+            || !Directory.Exists(targetDir))
             yield break;
 
         var linkLabel = Path.GetFileNameWithoutExtension(rplinkPath);

@@ -76,6 +76,7 @@ internal sealed partial class WebServer
     private readonly TimeProvider _podcastFeedCacheTimeProvider;
     private readonly string _podcastTopPoolCacheFilePath;
     private readonly string _libraryIndexCacheFile;
+    private readonly Lazy<BrowseCatalog> _browseCatalog;
     private readonly PresenceBroadcaster? _broadcaster;
     private readonly RemotePlay.Services.Discovery.DlnaDiscovery? _dlna;
     private readonly PlaybackHistory _playbackHistory;
@@ -91,6 +92,7 @@ internal sealed partial class WebServer
     private HashSet<string> _favorites = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _libraryIndexTimer;
     private readonly Timer _libraryWatcherDebounceTimer;
+    private readonly Timer _browseCatalogWatcherTimer;
     // True while the browser-side local player is active (set via /api/local-playing)
     public bool BrowserLocalPlaying => _browserLocalPlaying;
 
@@ -100,6 +102,7 @@ internal sealed partial class WebServer
     public void UpdateDebugMode(bool debugMode) => _debugMode = debugMode;
 
     private readonly object _libraryIndexGate = new();
+    private readonly object _browseCatalogBuildGate = new();
     private readonly object _musicIndexGate = new();
     private readonly object _libraryIndexCacheSaveLock = new();
     private readonly object _musicIndexCacheSaveLock = new();
@@ -113,14 +116,16 @@ internal sealed partial class WebServer
     // Folder item/track count cache for music browse: keys are "vis:<path>", "top:<path>", "rec:<path>"
     private readonly ConcurrentDictionary<string, (int count, DateTime expiry)> _folderCountCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly TimeSpan FolderCountCacheTtl = TimeSpan.FromDays(1);
-    private FileSystemWatcher? _libraryWatcher;
+    private readonly List<FileSystemWatcher> _libraryWatchers = [];
     private LibraryFile[] _libraryIndex = [];
     private MusicFile[] _musicIndex = [];
-    private DateTimeOffset _lastRequestUtc = DateTimeOffset.UtcNow;
+    private long _lastRequestUtcTicks = DateTimeOffset.UtcNow.UtcTicks;
     private DateTimeOffset? _lastIndexRefreshUtc;
     private DateTimeOffset? _lastMusicIndexRefreshUtc;
     private DateTimeOffset _libraryWatcherStartedUtc;
     private DateTimeOffset? _pendingLibraryRescanUtc;
+    private BrowseCatalogBuildState _browseCatalogBuildState = new();
+    private bool _browseCatalogBuildPending;
     private DateTimeOffset? _scanStartedUtc;
     private long _libraryScanDurationMs = -1;
     private int _scannedFiles;
@@ -255,7 +260,8 @@ internal sealed partial class WebServer
         System.Net.Http.HttpClient? podcastCatalogHttpClient = null,
         string? podcastTopPoolCacheFilePath = null,
         string? libraryIndexCacheFilePath = null,
-        VideoAudioCompatibilityTranscoder? videoAudioCompatibilityTranscoder = null)
+        VideoAudioCompatibilityTranscoder? videoAudioCompatibilityTranscoder = null,
+        string? browseCatalogFilePath = null)
     {
         _config = config;
         _expertMode = config.ExpertMode;
@@ -271,6 +277,10 @@ internal sealed partial class WebServer
         _libraryIndexCacheFile = string.IsNullOrWhiteSpace(libraryIndexCacheFilePath)
             ? AppPaths.LibraryIndexCacheFile
             : Path.GetFullPath(libraryIndexCacheFilePath);
+        var catalogFilePath = string.IsNullOrWhiteSpace(browseCatalogFilePath)
+            ? AppPaths.BrowseCatalogFile
+            : Path.GetFullPath(browseCatalogFilePath);
+        _browseCatalog = new Lazy<BrowseCatalog>(() => new BrowseCatalog(catalogFilePath));
         _videoAudioCompatibilityTranscoder = videoAudioCompatibilityTranscoder ?? new();
         LoadPodcastTopPoolCache();
         _broadcaster = broadcaster;
@@ -285,6 +295,8 @@ internal sealed partial class WebServer
         _libraryIndexTimer = new Timer(_ => RefreshLibraryIndexIfIdle(), null,
             TimeSpan.FromHours(24), TimeSpan.FromHours(24));
         _libraryWatcherDebounceTimer = new Timer(_ => RunDelayedLibraryRescan(), null,
+            Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _browseCatalogWatcherTimer = new Timer(_ => StartBrowseCatalogBuild(queueIfRunning: true), null,
             Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _staleLinkTimer = new Timer(_ => RunStaleLinkCheck(), null,
             TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15));
@@ -595,22 +607,7 @@ internal sealed partial class WebServer
 
     private bool HasFreshLibraryIndex()
     {
-        try
-        {
-            if (_libraryIndex.Length == 0 || _lastIndexRefreshUtc is null)
-                return false;
-
-            var root = _config.ResolvedMoviesPath;
-            if (!Directory.Exists(root))
-                return false;
-
-            var latestWriteUtc = Directory.GetLastWriteTimeUtc(root);
-            return latestWriteUtc <= _lastIndexRefreshUtc.Value.UtcDateTime;
-        }
-        catch
-        {
-            return false;
-        }
+        return _lastIndexRefreshUtc is not null;
     }
 
     private void LoadLibraryIndexCache()
@@ -833,16 +830,16 @@ internal sealed partial class WebServer
                 return albumHints;
             }
 
-                    private void LoadM3uIndexCache()
+                    private bool LoadM3uIndexCache()
                     {
                 try
                 {
                     if (!File.Exists(M3uIndexCacheFile))
-                        return;
+                        return false;
 
                     var json = File.ReadAllText(M3uIndexCacheFile);
                     var cache = JsonSerializer.Deserialize<M3uIndexCache>(json, CaseInsensitiveOptions);
-                    if (cache is null) return;
+                    if (cache is null) return false;
 
                     // Use a simple trimmed comparison — Path.GetFullPath() misbehaves on UNC paths
                     // (e.g. \\server\share) and would cause a valid cache to be silently discarded.
@@ -851,7 +848,7 @@ internal sealed partial class WebServer
                     if (!string.Equals(cachedRoot, configRoot, StringComparison.OrdinalIgnoreCase))
                     {
                         Logger.Info($"M3U index cache root '{cachedRoot}' does not match current root '{configRoot}' — discarding cache.");
-                        return;
+                        return false;
                     }
 
                     var dict = new Dictionary<string, M3uEntry>(cache.Entries.Length, StringComparer.OrdinalIgnoreCase);
@@ -868,10 +865,12 @@ internal sealed partial class WebServer
                     }
 
                     Logger.Info($"Loaded persistent M3U index: {dict.Count} playlist(s), {yearHints.Count} track-year hint(s), {albumHints.Count} track-album hint(s)");
+                    return true;
                 }
                 catch (Exception ex)
                 {
                     Logger.Error("Failed to load M3U index cache", ex);
+                    return false;
                 }
             }
 
@@ -1545,9 +1544,18 @@ internal sealed partial class WebServer
         _ = Task.Run(() =>
         {
             LoadLibraryIndexCache();
-            StartLibraryIndexRefresh(force: false);
+            if (_lastIndexRefreshUtc is null)
+            {
+                Logger.Info("No video library index cache found; starting the initial scan.");
+                StartLibraryIndexRefresh(force: true);
+            }
+            else
+            {
+                Logger.Info($"Using cached video library index ({_libraryIndex.Length} videos); startup scan skipped.");
+            }
+
             LoadMusicIndexCache();
-            LoadM3uIndexCache();
+            var hasM3uIndexCache = LoadM3uIndexCache();
             LoadLiveTvCatalogCache();
             // If no cache exists yet (first run), do a full scan to populate the index.
             // Otherwise, treat the loaded cache as authoritative until the user triggers /api/music/rescan.
@@ -1560,9 +1568,14 @@ internal sealed partial class WebServer
                 Logger.Info("No music index cache found - starting initial scan.");
                 StartMusicIndexRefresh(); // full scan includes M3U pass
             }
+            else if (!hasM3uIndexCache)
+            {
+                Logger.Info("No M3U index cache found; starting the initial playlist scan.");
+                StartM3uIndexRefresh();
+            }
             else
             {
-                StartM3uIndexRefresh(); // fast M3U-only pass; track index already loaded
+                Logger.Info("Using cached music and M3U indexes; startup scans skipped.");
             }
         });
 
@@ -1637,45 +1650,63 @@ internal sealed partial class WebServer
         try { _thumbnailQueueCancellation?.Dispose(); } catch { }
         try { _libraryIndexTimer.Dispose(); } catch { }
         try { _libraryWatcherDebounceTimer.Dispose(); } catch { }
+        try { _browseCatalogWatcherTimer.Dispose(); } catch { }
         try { _staleLinkTimer.Dispose(); } catch { }
-        try { _libraryWatcher?.Dispose(); } catch { }
+        foreach (var watcher in _libraryWatchers)
+        {
+            try { watcher.Dispose(); } catch { }
+        }
+        _libraryWatchers.Clear();
         try { _listener.Stop(); } catch { }
     }
 
     private void StartLibraryWatcher()
     {
-        try
+        foreach (var root in _config.AllResolvedMoviesPaths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            _libraryWatcher?.Dispose();
-            var root = _config.ResolvedMoviesPath;
             if (!Directory.Exists(root))
-                return;
+                continue;
 
-            _libraryWatcher = new FileSystemWatcher(root)
+            try
             {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
-                EnableRaisingEvents = true
-            };
-            _libraryWatcher.Created += OnLibraryChanged;
-            _libraryWatcher.Deleted += OnLibraryChanged;
-            _libraryWatcher.Renamed += OnLibraryRenamed;
-            _libraryWatcherStartedUtc = DateTimeOffset.UtcNow;
-            Logger.Info($"Library watcher started: {root}");
+                var watcher = new FileSystemWatcher(root)
+                {
+                    IncludeSubdirectories = true,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    EnableRaisingEvents = true
+                };
+                watcher.Created += OnLibraryChanged;
+                watcher.Changed += OnLibraryChanged;
+                watcher.Deleted += OnLibraryChanged;
+                watcher.Renamed += OnLibraryRenamed;
+                watcher.Error += OnLibraryWatcherError;
+                _libraryWatchers.Add(watcher);
+                Logger.Info($"Library watcher started: {root}");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Library watcher failed to start: {root}", ex);
+            }
         }
-        catch (Exception ex)
-        {
-            Logger.Error("Library watcher failed to start", ex);
-        }
+
+        _libraryWatcherStartedUtc = DateTimeOffset.UtcNow;
     }
 
     private void OnLibraryChanged(object sender, FileSystemEventArgs e)
     {
+        if (e.ChangeType == WatcherChangeTypes.Changed && !RplinkHelper.IsRplinkFile(e.FullPath))
+        {
+            ScheduleBrowseCatalogRefresh(e.FullPath);
+            return;
+        }
+
         if (!WebPathHelpers.IsVideoFile(e.FullPath, _videoExtensions)
             && !RplinkHelper.IsRplinkFile(e.FullPath)
-            && !Directory.Exists(e.FullPath))
+            && !Directory.Exists(e.FullPath)
+            && !(e.ChangeType == WatcherChangeTypes.Deleted && IsBrowseCatalogRelevantPath(e.FullPath)))
             return;
 
+        ScheduleBrowseCatalogRefresh(e.FullPath);
         ScheduleLibraryRescan();
     }
 
@@ -1688,7 +1719,37 @@ internal sealed partial class WebServer
             && !Directory.Exists(e.FullPath))
             return;
 
+        ScheduleBrowseCatalogRefresh(e.FullPath);
+        ScheduleBrowseCatalogRefresh(e.OldFullPath);
         ScheduleLibraryRescan();
+    }
+
+    private void OnLibraryWatcherError(object sender, ErrorEventArgs e)
+    {
+        Logger.Error(
+            "LibraryWatcher",
+            "Library watcher reported an error; scheduling browse catalog reconciliation.",
+            e.GetException());
+        _browseCatalogWatcherTimer.Change(TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+    }
+
+    private void ScheduleBrowseCatalogRefresh(string path)
+    {
+        if (IsBrowseCatalogRelevantPath(path))
+            _browseCatalogWatcherTimer.Change(TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+    }
+
+    private static bool IsBrowseCatalogRelevantPath(string path)
+    {
+        var segments = Path.GetFullPath(path).Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+        return segments.Any(segment =>
+            string.Equals(segment, "Genres", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(segment, "Actors", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(segment, "@Master.Movies", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(segment, "@Master.Series", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(segment, "@Master.Anime", StringComparison.OrdinalIgnoreCase));
     }
 
     private void ScheduleLibraryRescan()
@@ -1718,8 +1779,8 @@ internal sealed partial class WebServer
     {
         var pendingUtc = _pendingLibraryRescanUtc;
         _pendingLibraryRescanUtc = null;
-        Logger.Info($"Delayed library rescan starting (scheduled for {pendingUtc:u})");
-        StartLibraryIndexRefresh(force: true);
+        Logger.Info($"Delayed library rescan reached its due time ({pendingUtc:u}); checking overnight/idle conditions.");
+        RefreshLibraryIndexIfIdle();
     }
 
     private static readonly string ManifestJson = JsonSerializer.Serialize(new

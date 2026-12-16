@@ -457,6 +457,24 @@ internal sealed class VideoPlayerProcessManager : IDisposable
         return response?.Success == true;
     }
 
+    public async Task<bool> SendSetSubtitleTrackAsync(int trackId, CancellationToken ct = default)
+    {
+        var response = await SendCommandAsync<AcknowledgmentResponse>(new SetSubtitleTrackCommand
+        {
+            MessageType = nameof(SetSubtitleTrackCommand),
+            TrackId = trackId
+        }, ct).ConfigureAwait(false);
+
+        if (response?.Success != true)
+        {
+            _logger($"[VideoPlayerManager] Subtitle track {trackId} was not acknowledged: {response?.ErrorMessage ?? "no response"}");
+            return false;
+        }
+
+        _lastKnownState.SubtitlesEnabled = trackId != -1;
+        return true;
+    }
+
     public async Task<bool> SendSetAdjacentVideoTitlesAsync(
         string filePath,
         string? previousTitle,

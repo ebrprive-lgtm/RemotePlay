@@ -76,6 +76,7 @@ internal sealed record AppConfig
     public string DiscogsToken { get; init; } = string.Empty;
 
     public int LibraryPageSize { get; init; } = 200;
+    public bool EnableLibraryPaging { get; init; }
 
     /// <summary>
     /// Path to the folder containing updated application files.

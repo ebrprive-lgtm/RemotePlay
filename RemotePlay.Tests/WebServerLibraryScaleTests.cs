@@ -56,6 +56,8 @@ public sealed class WebServerLibraryScaleTests(ITestOutputHelper output)
                 {
                     Port = port,
                     AdditionalMoviesPaths = [moviesRoot],
+                    LibraryPageSize = 25,
+                    EnableLibraryPaging = true,
                     MaxRequestsPerIpPerWindow = 0,
                 },
                 WebServerApiTests.BuildStubCallbacks(),
@@ -89,25 +91,152 @@ public sealed class WebServerLibraryScaleTests(ITestOutputHelper output)
                 await searchResponse.Content.ReadAsStringAsync(timeout.Token));
             Assert.Equal(1, searchJson.RootElement.GetProperty("totalFiles").GetInt32());
 
-            using var browseResponse = await client.GetAsync(
-                "/api/browse?dir="
-                    + Uri.EscapeDataString(WebPathHelpers.EncodePath(targetDecade)),
-                timeout.Token);
-            Assert.Equal(HttpStatusCode.OK, browseResponse.StatusCode);
-            using var browseJson = JsonDocument.Parse(
-                await browseResponse.Content.ReadAsStringAsync(timeout.Token));
-            Assert.Contains(
-                targetName,
-                browseJson.RootElement.GetProperty("files")
-                    .EnumerateArray()
-                    .Select(file => file.GetProperty("name").GetString()));
+            var browsedNames = new HashSet<string>(StringComparer.Ordinal);
+            for (var offset = 0; offset < filesPerDecade; offset += 25)
+            {
+                using var browseResponse = await client.GetAsync(
+                    "/api/browse?dir="
+                        + Uri.EscapeDataString(WebPathHelpers.EncodePath(targetDecade))
+                        + "&offset="
+                        + offset,
+                    timeout.Token);
+                Assert.Equal(HttpStatusCode.OK, browseResponse.StatusCode);
+                using var browseJson = JsonDocument.Parse(
+                    await browseResponse.Content.ReadAsStringAsync(timeout.Token));
+                var browse = browseJson.RootElement;
+                Assert.Equal(filesPerDecade, browse.GetProperty("totalFiles").GetInt32());
+                Assert.Equal(offset + 25 < filesPerDecade, browse.GetProperty("hasMoreFiles").GetBoolean());
+                foreach (var file in browse.GetProperty("files").EnumerateArray())
+                {
+                    Assert.Equal(3, file.GetProperty("sizeBytes").GetInt64());
+                    Assert.True(browsedNames.Add(file.GetProperty("name").GetString()!));
+                }
+            }
+
+            Assert.Equal(filesPerDecade, browsedNames.Count);
+            Assert.Contains(targetName, browsedNames);
         }
         finally
         {
             client?.Dispose();
             server?.Stop();
+            await DeleteTemporaryDirectoryAsync(temporaryDirectory);
+        }
+    }
+
+    [Fact]
+    public async Task ExistingEmptyIndexCacheSkipsStartupRescan()
+    {
+        var temporaryDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "RemotePlayLibraryCacheTests",
+            Guid.NewGuid().ToString("N"));
+        var moviesRoot = Path.Combine(temporaryDirectory, "movies");
+        var indexCachePath = Path.Combine(temporaryDirectory, "library-index.json");
+        var cachedScanUtc = DateTimeOffset.UtcNow.AddDays(-10);
+        Directory.CreateDirectory(moviesRoot);
+        File.WriteAllBytes(Path.Combine(moviesRoot, "Must Not BeIndexed.mkv"), [0x52, 0x50, 0x01]);
+        File.WriteAllText(indexCachePath, JsonSerializer.Serialize(new LibraryIndexCache
+        {
+            RootPath = moviesRoot,
+            CreatedUtc = cachedScanUtc,
+            Files = [],
+        }));
+
+        WebServer? server = null;
+        try
+        {
+            server = WebServerTestServer.Start(port => new WebServer(
+                new AppConfig
+                {
+                    Port = port,
+                    AdditionalMoviesPaths = [moviesRoot],
+                    MaxRequestsPerIpPerWindow = 0,
+                },
+                WebServerApiTests.BuildStubCallbacks(),
+                podcastTopPoolCacheFilePath: Path.Combine(temporaryDirectory, "podcast-top-pool.json"),
+                libraryIndexCacheFilePath: indexCachePath)).Server;
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (server.LibraryStatus.CompletedUtc != cachedScanUtc)
+                await Task.Delay(20, timeout.Token);
+
+            Assert.False(server.LibraryStatus.IsScanning);
+            Assert.Equal(0, server.LibraryStatus.IndexedFiles);
+        }
+        finally
+        {
+            server?.Stop();
+            await DeleteTemporaryDirectoryAsync(temporaryDirectory);
+        }
+    }
+
+    [Fact]
+    public void CachedResolutionHandles800NestedMovieLinksPromptly()
+    {
+        const int movieCount = 800;
+        var temporaryDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "RemotePlayLibraryScaleTests",
+            Guid.NewGuid().ToString("N"));
+        var moviesRoot = Path.Combine(temporaryDirectory, "movies");
+        var masterMovies = Path.Combine(moviesRoot, "@Master.Movies");
+        var linkFolder = Path.Combine(moviesRoot, "Genres", "Action", "Movies");
+        Directory.CreateDirectory(masterMovies);
+        Directory.CreateDirectory(linkFolder);
+
+        for (var movieIndex = 0; movieIndex < movieCount; movieIndex++)
+        {
+            var movieName = $"NestedMovie-{movieIndex:D4}";
+            var collectionDirectory = Path.Combine(masterMovies, $"Collection-{movieIndex / 50:D2}");
+            Directory.CreateDirectory(collectionDirectory);
+            File.WriteAllBytes(Path.Combine(collectionDirectory, movieName + ".mp4"), [0x52, 0x50, 0x01]);
+            File.WriteAllText(Path.Combine(linkFolder, movieName + ".rplink"), "@Movie");
+        }
+
+        try
+        {
+            var targetLookupCache = new RplinkHelper.TargetLookupCache();
+            var stopwatch = Stopwatch.StartNew();
+            for (var movieIndex = 0; movieIndex < movieCount; movieIndex++)
+            {
+                var movieName = $"NestedMovie-{movieIndex:D4}";
+                var linkPath = Path.Combine(linkFolder, movieName + ".rplink");
+                var inspection = RplinkHelper.InspectTarget(linkPath, targetLookupCache);
+                Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+                Assert.Equal(
+                    Path.Combine(masterMovies, $"Collection-{movieIndex / 50:D2}", movieName + ".mp4"),
+                    inspection.ResolvedTarget);
+            }
+
+            stopwatch.Stop();
+            output.WriteLine($"Resolved {movieCount} nested movie links in {stopwatch.Elapsed}.");
+            Assert.True(
+                stopwatch.Elapsed < TimeSpan.FromSeconds(30),
+                $"Resolving {movieCount} nested movie links took {stopwatch.Elapsed}.");
+        }
+        finally
+        {
             if (Directory.Exists(temporaryDirectory))
                 Directory.Delete(temporaryDirectory, recursive: true);
+        }
+    }
+
+    private static async Task DeleteTemporaryDirectoryAsync(string path)
+    {
+        const int maxRetries = 20;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, recursive: true);
+                return;
+            }
+            catch (IOException) when (attempt < maxRetries)
+            {
+                await Task.Delay(100);
+            }
         }
     }
 

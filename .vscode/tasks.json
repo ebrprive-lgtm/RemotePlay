@@ -59,7 +59,9 @@
       "args": [
         "test",
         "--allow-read=WebAssets/app-live-tv.js",
-        "${workspaceFolder}\\RemotePlay.Tests\\WebAssets\\app-live-tv.browser.test.mjs"
+        "--allow-read=WebAssets/app-podcasts.js",
+        "${workspaceFolder}\\RemotePlay.Tests\\WebAssets\\app-live-tv.browser.test.mjs",
+        "${workspaceFolder}\\RemotePlay.Tests\\WebAssets\\app-podcasts.browser.test.mjs"
       ],
       "options": {
         "cwd": "${workspaceFolder}"

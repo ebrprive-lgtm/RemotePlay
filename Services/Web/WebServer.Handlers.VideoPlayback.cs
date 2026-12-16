@@ -1,7 +1,10 @@
 ﻿using System.Globalization;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Text.Json;
+using System.Collections.Concurrent;
+using System.Threading;
 
 namespace RemotePlay;
 
@@ -9,10 +12,13 @@ namespace RemotePlay;
 
 internal sealed partial class WebServer
 {
+    private readonly ConcurrentDictionary<string, byte> _videoDurationProbesPending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _videoDurationProbeSlots = new(4, 4);
+
     private void HandleSearch(HttpListenerContext ctx)
     {
         var query = (ctx.Request.QueryString["q"] ?? string.Empty).Trim();
-        if (_libraryIndex.Length == 0)
+        if (_lastIndexRefreshUtc is null)
             StartLibraryIndexRefresh(force: false);
 
         var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -22,7 +28,9 @@ internal sealed partial class WebServer
         var naturalComparer = _naturalComparer;
 
         var offset = ReadNonNegativeInt(ctx.Request.QueryString["offset"]);
-        var limit = ReadPositiveInt(ctx.Request.QueryString["limit"], _config.EffectiveLibraryPageSize, 1000);
+        var limit = _config.EnableLibraryPaging
+            ? ReadPositiveInt(ctx.Request.QueryString["limit"], _config.EffectiveLibraryPageSize, 1000)
+            : int.MaxValue;
 
         var matchingFiles = terms.Length == 0
             ? []
@@ -480,6 +488,8 @@ internal sealed partial class WebServer
 
     private void HandleBrowse(HttpListenerContext ctx)
     {
+        var browseStopwatch = Stopwatch.StartNew();
+        var browseId = Guid.NewGuid().ToString("N")[..8];
         var root = _config.ResolvedMoviesPath;
         var dirParam = ctx.Request.QueryString["dir"];
 
@@ -499,8 +509,28 @@ internal sealed partial class WebServer
             }
         }
 
-        if (!Directory.Exists(targetDir))
+        var relativeDir = Path.GetRelativePath(root, targetDir);
+        var appVersion = typeof(WebServer).Assembly.GetName().Version?.ToString() ?? "unknown";
+        Logger.Info("VideoBrowse", $"[{browseId}] Browse started: appVersion={appVersion}, dir='{relativeDir}'.");
+        var offset = ReadNonNegativeInt(ctx.Request.QueryString["offset"]);
+        var limit = _config.EnableLibraryPaging
+            ? ReadPositiveInt(ctx.Request.QueryString["limit"], _config.EffectiveLibraryPageSize, 1000)
+            : int.MaxValue;
+        if (_browseCatalog.Value.TryReadDirectory(targetDir, offset, limit, out var cachedBrowse)
+            && cachedBrowse is not null)
         {
+            SendBrowseCatalogResponse(ctx, browseId, root, targetDir, relativeDir, offset, limit, cachedBrowse);
+            return;
+        }
+
+        var directoryCheckStopwatch = Stopwatch.StartNew();
+        var targetDirectoryExists = Directory.Exists(targetDir);
+        directoryCheckStopwatch.Stop();
+        if (!targetDirectoryExists)
+        {
+            Logger.Info(
+                "VideoBrowse",
+                $"[{browseId}] Directory missing: dir='{relativeDir}', directoryCheckMs={directoryCheckStopwatch.ElapsedMilliseconds}.");
             try { Directory.CreateDirectory(targetDir); } catch { }
             // When browsing root and the primary path doesn't exist, check whether any
             // configured movie root is valid so the client can show the right empty state.
@@ -518,6 +548,8 @@ internal sealed partial class WebServer
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDir)),
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)),
             StringComparison.OrdinalIgnoreCase);
+        Logger.Info("VideoBrowse", $"[{browseId}] Enumerating subfolders: dir='{relativeDir}'.");
+        var folderEnumerationStopwatch = Stopwatch.StartNew();
         var regularFolders = Directory.EnumerateDirectories(targetDir)
             .Where(d =>
             {
@@ -528,61 +560,285 @@ internal sealed partial class WebServer
                 return !_hiddenFolderNames.Contains(folderName)
                     && (!folderName.StartsWith('@') || isMasterLibrary);
             })
-            .Select(d => (name: Path.GetFileName(d), dir: WebPathHelpers.EncodePath(d), isLink: false, virtualPath: string.Empty));
+            .Select(d => (name: Path.GetFileName(d), dir: WebPathHelpers.EncodePath(d), isLink: false, virtualPath: string.Empty))
+            .ToArray();
+        folderEnumerationStopwatch.Stop();
+        Logger.Info(
+            "VideoBrowse",
+            $"[{browseId}] Subfolders enumerated: count={regularFolders.Length}, elapsedMs={folderEnumerationStopwatch.ElapsedMilliseconds}.");
 
-        // Folder-link .rplink entries (target is a directory)
-        var folderLinkFolders = Directory.EnumerateFiles(targetDir, "*" + RplinkHelper.Extension)
-            .Where(RplinkHelper.IsTargetFolder)
-            .Select(f =>
+        Logger.Info("VideoBrowse", $"[{browseId}] Enumerating files: dir='{relativeDir}'.");
+        var fileEnumerationStopwatch = Stopwatch.StartNew();
+        var directoryFiles = new DirectoryInfo(targetDir).EnumerateFiles().ToArray();
+        fileEnumerationStopwatch.Stop();
+        var rplinkCount = directoryFiles.Count(file => RplinkHelper.IsRplinkFile(file.FullName));
+        Logger.Info(
+            "VideoBrowse",
+            $"[{browseId}] Files enumerated: count={directoryFiles.Length}, rplinks={rplinkCount}, elapsedMs={fileEnumerationStopwatch.ElapsedMilliseconds}.");
+
+        var browseCandidates = new List<(string name, FileInfo fileInfo, bool isLink)>();
+        foreach (var file in directoryFiles)
+        {
+            if (WebPathHelpers.IsVideoFile(file.FullName, _videoExtensions))
             {
-                var target = RplinkHelper.TryReadTarget(f);
-                var linkName = Path.GetFileNameWithoutExtension(f);
-                return (name: Path.GetFileNameWithoutExtension(f),
-                        dir: target is not null ? WebPathHelpers.EncodePath(target) : string.Empty,
-                        isLink: true,
-                        virtualPath: Path.Combine(targetDir, linkName));
-            })
-            .Where(x => !string.IsNullOrEmpty(x.dir));
+                browseCandidates.Add((Path.GetFileNameWithoutExtension(file.Name), file, false));
+            }
+            else if (RplinkHelper.IsRplinkFile(file.FullName))
+            {
+                browseCandidates.Add((Path.GetFileNameWithoutExtension(file.Name), file, true));
+            }
+        }
 
+        var candidateSortStopwatch = Stopwatch.StartNew();
+        var orderedCandidates = browseCandidates
+            .OrderBy(candidate => candidate.name, naturalComparer)
+            .ToArray();
+        candidateSortStopwatch.Stop();
+        var useLazyMovieLinkPaging =
+            rplinkCount > limit
+            && string.Equals(Path.GetFileName(targetDir), "Movies", StringComparison.OrdinalIgnoreCase)
+            && browseCandidates
+                .Where(candidate => candidate.isLink)
+                .All(candidate => RplinkHelper.GetDecadeFolderName(candidate.name) is not null);
+        var candidateStart = useLazyMovieLinkPaging
+            ? Math.Min(offset, orderedCandidates.Length)
+            : 0;
+        var candidatesToResolve = useLazyMovieLinkPaging
+            ? orderedCandidates.Skip(candidateStart).Take(limit).ToArray()
+            : orderedCandidates;
+        Logger.Info(
+            "VideoBrowse",
+            $"[{browseId}] Resolution page selected: lazyMovieLinkPaging={useLazyMovieLinkPaging}, "
+                + $"candidates={orderedCandidates.Length}, offset={candidateStart}, "
+                + $"pageCandidates={candidatesToResolve.Length}, limit={limit}, "
+                + $"candidateSortMs={candidateSortStopwatch.ElapsedMilliseconds}.");
+
+        var folderLinkFolders = new List<(string name, string dir, bool isLink, string virtualPath)>();
+        var matchingFiles = new List<(string name, string filePath, bool isLink, string? linkSourcePath, FileInfo fileInfo)>();
+        var targetLookupCache = _libraryTargetLookupCache;
+        var fileProcessingStopwatch = Stopwatch.StartNew();
+        var resolvedRplinkCount = 0;
+        var unresolvedRplinkStatuses = new Dictionary<RplinkHelper.RplinkTargetStatus, int>();
+        var rplinkResolutionMs = 0L;
+        var slowestRplinkMs = 0L;
+        var slowestRplinkName = "-";
+        var processedRplinkCount = 0;
+        foreach (var candidate in candidatesToResolve)
+        {
+            var file = candidate.fileInfo;
+            var filePath = file.FullName;
+            if (!candidate.isLink)
+            {
+                matchingFiles.Add((
+                    candidate.name,
+                    filePath,
+                    false,
+                    null,
+                    file));
+                continue;
+            }
+
+            processedRplinkCount++;
+            var logLinkProgress = useLazyMovieLinkPaging
+                ? processedRplinkCount <= 5 || processedRplinkCount % 10 == 0
+                : rplinkCount <= 20
+                || processedRplinkCount == 1
+                || processedRplinkCount % 50 == 0;
+            if (logLinkProgress)
+            {
+                Logger.Info(
+                    "VideoBrowse",
+                    $"[{browseId}] Resolving .rplink {processedRplinkCount} on page "
+                        + $"(totalRplinks={rplinkCount}, pageOffset={candidateStart}): '{file.Name}'.");
+            }
+
+            var linkStopwatch = Stopwatch.StartNew();
+            var inspection = RplinkHelper.InspectTarget(filePath, targetLookupCache, root);
+            linkStopwatch.Stop();
+            var linkElapsedMs = linkStopwatch.ElapsedMilliseconds;
+            rplinkResolutionMs += linkElapsedMs;
+            if (linkElapsedMs > slowestRplinkMs)
+            {
+                slowestRplinkMs = linkElapsedMs;
+                slowestRplinkName = file.Name;
+            }
+
+            if (inspection.Status != RplinkHelper.RplinkTargetStatus.Resolved
+                || inspection.ResolvedTarget is not { } target)
+            {
+                unresolvedRplinkStatuses.TryGetValue(inspection.Status, out var statusCount);
+                unresolvedRplinkStatuses[inspection.Status] = statusCount + 1;
+                if (logLinkProgress || linkElapsedMs >= 250)
+                {
+                    Logger.Info(
+                        "VideoBrowse",
+                        $"[{browseId}] .rplink inspected: '{file.Name}', status={inspection.Status}, elapsedMs={linkElapsedMs}.");
+                }
+                continue;
+            }
+
+            resolvedRplinkCount++;
+            if (logLinkProgress || linkElapsedMs >= 250)
+            {
+                Logger.Info(
+                    "VideoBrowse",
+                    $"[{browseId}] .rplink inspected: '{file.Name}', status=Resolved, elapsedMs={linkElapsedMs}.");
+            }
+
+            var linkName = candidate.name;
+            if (Directory.Exists(target))
+            {
+                folderLinkFolders.Add((
+                    linkName,
+                    WebPathHelpers.EncodePath(target),
+                    true,
+                    Path.Combine(targetDir, linkName)));
+                continue;
+            }
+
+            matchingFiles.Add((
+                linkName,
+                target,
+                true,
+                filePath,
+                new FileInfo(target)));
+        }
+        fileProcessingStopwatch.Stop();
+        var unresolvedStatusSummary = unresolvedRplinkStatuses.Count == 0
+            ? "none"
+            : string.Join(",", unresolvedRplinkStatuses.Select(status => $"{status.Key}:{status.Value}"));
+        Logger.Info(
+            "VideoBrowse",
+            $"[{browseId}] File/link processing complete: lazyMovieLinkPaging={useLazyMovieLinkPaging}, "
+                + $"processedRplinks={processedRplinkCount}/{rplinkCount}, resolvedRplinks={resolvedRplinkCount}, "
+                + $"unresolvedStatuses=[{unresolvedStatusSummary}], linkResolutionMs={rplinkResolutionMs}, "
+                + $"slowestRplink='{slowestRplinkName}'/{slowestRplinkMs}ms, "
+                + $"elapsedMs={fileProcessingStopwatch.ElapsedMilliseconds}.");
+
+        var sortStopwatch = Stopwatch.StartNew();
         var folders = regularFolders.Concat(folderLinkFolders)
             .OrderBy(f => f.name, naturalComparer)
             .Select(f => new { f.name, f.dir, f.isLink, f.virtualPath })
             .ToArray();
 
+        var historyStopwatch = Stopwatch.StartNew();
         var history = GetHistoryForIp(GetClientIp(ctx));
         var resumeMap = GetMergedProgressMap(history);
         var watchedSet = GetMergedWatchedSet(history);
-        var offset = ReadNonNegativeInt(ctx.Request.QueryString["offset"]);
-        var limit = ReadPositiveInt(ctx.Request.QueryString["limit"], _config.EffectiveLibraryPageSize, 1000);
+        historyStopwatch.Stop();
 
-        // Collect regular video files
-        var videoFiles = Directory.EnumerateFiles(targetDir)
-            .Where(f => WebPathHelpers.IsVideoFile(f, _videoExtensions))
-            .Select(f => (name: Path.GetFileNameWithoutExtension(f), filePath: f, isLink: false, linkSourcePath: (string?)null));
-
-        // Collect resolved .rplink files (file targets only â€” folder targets appear as folder rows above)
-        var linkFiles = Directory.EnumerateFiles(targetDir)
-            .Where(RplinkHelper.IsRplinkFile)
-            .Where(f => !RplinkHelper.IsTargetFolder(f))
-            .Select(f => (name: Path.GetFileNameWithoutExtension(f), target: RplinkHelper.TryReadTarget(f), rplinkPath: f))
-            .Where(t => t.target is not null)
-            .Select(t => (name: t.name, filePath: t.target!, isLink: true, linkSourcePath: (string?)t.rplinkPath));
-
-        var matchingFiles = videoFiles.Concat(linkFiles)
+        var orderedFiles = matchingFiles
             .OrderBy(f => f.name, naturalComparer)
             .ToArray();
+        sortStopwatch.Stop();
 
-        var files = matchingFiles
-            .Skip(offset)
-            .Take(limit)
-            .Select(f => BuildCardFile(f.name, f.filePath, resumeMap, isFavorite: IsFavorite(f.filePath), isLink: f.isLink, linkSourcePath: f.linkSourcePath, watchedSet: watchedSet))
+        var cardBuildStopwatch = Stopwatch.StartNew();
+        var filesForPage = useLazyMovieLinkPaging
+            ? orderedFiles
+            : orderedFiles.Skip(offset).Take(limit).ToArray();
+        var files = filesForPage
+            .Select(f => BuildCardFile(
+                f.name,
+                f.filePath,
+                resumeMap,
+                isFavorite: IsFavorite(f.filePath),
+                isLink: f.isLink,
+                linkSourcePath: f.linkSourcePath,
+                watchedSet: watchedSet,
+                knownSizeBytes: TryGetFileSize(f.fileInfo)))
             .ToArray();
+        cardBuildStopwatch.Stop();
+        var nextOffset = useLazyMovieLinkPaging
+            ? candidateStart + candidatesToResolve.Length
+            : offset + files.Length;
+        var totalFiles = useLazyMovieLinkPaging ? orderedCandidates.Length : orderedFiles.Length;
+        var hasMoreFiles = useLazyMovieLinkPaging
+            ? nextOffset < orderedCandidates.Length
+            : offset + files.Length < orderedFiles.Length;
 
         // Parent dir (null if we're already at root)
         string? parentEncoded = null;
         var parent = Path.GetDirectoryName(targetDir);
         if (parent is not null && WebPathHelpers.IsUnderRoot(parent, root))
             parentEncoded = WebPathHelpers.EncodePath(parent);
+
+        var serializationStopwatch = Stopwatch.StartNew();
+        var result = JsonSerializer.Serialize(new
+        {
+            folders,
+            files,
+            current = Path.GetFileName(targetDir),
+            currentFull = targetDir,
+            parent = parentEncoded,
+            breadcrumbs = BuildBreadcrumbs(root, targetDir),
+            isRoot = string.Equals(targetDir, root, StringComparison.OrdinalIgnoreCase),
+            totalFiles,
+            totalFilesIsEstimate = useLazyMovieLinkPaging,
+            offset,
+            limit,
+            nextOffset,
+            hasMoreFiles
+        });
+        serializationStopwatch.Stop();
+
+        var responseStopwatch = Stopwatch.StartNew();
+        TrySendResponse(ctx, 200, "application/json", result);
+        responseStopwatch.Stop();
+        Logger.Info(
+            "VideoBrowse",
+            $"[{browseId}] Browse completed: dir='{relativeDir}', folders={folders.Length}, "
+                + $"candidateFiles={orderedCandidates.Length}, resolvedFiles={orderedFiles.Length}, "
+                + $"pageFiles={files.Length}, totalFiles={totalFiles}, totalFilesIsEstimate={useLazyMovieLinkPaging}, "
+                + $"rplinks={rplinkCount}, "
+                + $"directoryCheckMs={directoryCheckStopwatch.ElapsedMilliseconds}, "
+                + $"folderEnumerationMs={folderEnumerationStopwatch.ElapsedMilliseconds}, "
+                + $"fileEnumerationMs={fileEnumerationStopwatch.ElapsedMilliseconds}, "
+                + $"historyMs={historyStopwatch.ElapsedMilliseconds}, sortMs={sortStopwatch.ElapsedMilliseconds}, "
+                + $"cardBuildMs={cardBuildStopwatch.ElapsedMilliseconds}, "
+                + $"serializationMs={serializationStopwatch.ElapsedMilliseconds}, "
+                + $"responseMs={responseStopwatch.ElapsedMilliseconds}, "
+                + $"responseBytes={System.Text.Encoding.UTF8.GetByteCount(result)}, totalMs={browseStopwatch.ElapsedMilliseconds}.");
+    }
+
+    private void SendBrowseCatalogResponse(
+        HttpListenerContext ctx,
+        string browseId,
+        string root,
+        string targetDir,
+        string relativeDir,
+        int offset,
+        int limit,
+        BrowseCatalogSnapshot snapshot)
+    {
+        var history = GetHistoryForIp(GetClientIp(ctx));
+        var resumeMap = GetMergedProgressMap(history);
+        var watchedSet = GetMergedWatchedSet(history);
+        var folders = snapshot.Folders
+            .Select(folder => new
+            {
+                name = folder.Name,
+                dir = WebPathHelpers.EncodePath(folder.Path),
+                isLink = folder.IsLink,
+                virtualPath = folder.VirtualPath,
+            })
+            .ToArray();
+        var files = snapshot.Files
+            .Select(file => BuildCardFile(
+                file.Name,
+                file.Path,
+                resumeMap,
+                isFavorite: IsFavorite(file.Path),
+                isLink: file.IsLink,
+                linkSourcePath: file.LinkSourcePath,
+                watchedSet: watchedSet,
+                knownSizeBytes: file.SizeBytes))
+            .ToArray();
+        var nextOffset = offset + files.Length;
+        var hasMoreFiles = nextOffset < snapshot.TotalFiles;
+        var parent = Path.GetDirectoryName(targetDir);
+        var parentEncoded = parent is not null && WebPathHelpers.IsUnderRoot(parent, root)
+            ? WebPathHelpers.EncodePath(parent)
+            : null;
 
         var result = JsonSerializer.Serialize(new
         {
@@ -593,13 +849,20 @@ internal sealed partial class WebServer
             parent = parentEncoded,
             breadcrumbs = BuildBreadcrumbs(root, targetDir),
             isRoot = string.Equals(targetDir, root, StringComparison.OrdinalIgnoreCase),
-            totalFiles = matchingFiles.Length,
+            totalFiles = snapshot.TotalFiles,
+            totalFilesIsEstimate = false,
             offset,
             limit,
-            hasMoreFiles = offset + files.Length < matchingFiles.Length
+            nextOffset,
+            hasMoreFiles,
         });
-
         TrySendResponse(ctx, 200, "application/json", result);
+        Logger.Info(
+            "VideoBrowse",
+            $"[{browseId}] Browse completed from local catalog: dir='{relativeDir}', "
+                + $"folders={folders.Length}, pageFiles={files.Length}, totalFiles={snapshot.TotalFiles}, "
+                + $"offset={offset}, limit={limit}, hasMoreFiles={hasMoreFiles}, "
+                + $"responseBytes={System.Text.Encoding.UTF8.GetByteCount(result)}.");
     }
 
     private static int ReadNonNegativeInt(string? value) => MediaControlValueParser.ReadNonNegativeInt(value);
@@ -1027,13 +1290,16 @@ internal sealed partial class WebServer
         TrySendResponse(ctx, 200, "application/json", JsonSerializer.Serialize(result));
     }
 
-    private object BuildCardFile(string name, string filePath, IReadOnlyDictionary<string, RecentPlaybackItem> resumeMap, string folder = "", bool isFavorite = false, bool isLink = false, string? linkSourcePath = null, IReadOnlySet<string>? watchedSet = null)
+    private object BuildCardFile(string name, string filePath, IReadOnlyDictionary<string, RecentPlaybackItem> resumeMap, string folder = "", bool isFavorite = false, bool isLink = false, string? linkSourcePath = null, IReadOnlySet<string>? watchedSet = null, long? knownSizeBytes = null)
     {
         resumeMap.TryGetValue(filePath, out var resume);
         var progress = resume is null || resume.DurationSeconds <= 0 ? 0 : Math.Round(resume.PositionSeconds / resume.DurationSeconds, 3);
         var watched = (watchedSet?.Contains(filePath) ?? false) || progress >= 0.95;
-        long sizeBytes = 0;
-        try { sizeBytes = new FileInfo(filePath).Length; } catch { }
+        var sizeBytes = knownSizeBytes ?? 0;
+        if (knownSizeBytes is null)
+        {
+            try { sizeBytes = new FileInfo(filePath).Length; } catch { }
+        }
 
         // Prefer duration from resume map (already known from playback).
         // Fall back to the background-populated cache.
@@ -1050,14 +1316,7 @@ internal sealed partial class WebServer
         }
         else
         {
-            // Schedule a one-shot background probe; result lands in cache for next request.
-            var pathCapture = filePath;
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                var d = ReadFileDurationSeconds(pathCapture);
-                if (d > 0)
-                    _videoDurationCache[pathCapture] = d;
-            });
+            QueueVideoDurationProbe(filePath);
         }
 
         return new
@@ -1077,6 +1336,40 @@ internal sealed partial class WebServer
             ext = Path.GetExtension(filePath).TrimStart('.').ToUpperInvariant(),
             sizeBytes
         };
+    }
+
+    private void QueueVideoDurationProbe(string filePath)
+    {
+        if (!_videoDurationProbesPending.TryAdd(filePath, 0))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _videoDurationProbeSlots.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    var duration = ReadFileDurationSeconds(filePath);
+                    if (duration > 0)
+                        _videoDurationCache[filePath] = duration;
+                }
+                finally
+                {
+                    _videoDurationProbeSlots.Release();
+                }
+            }
+            finally
+            {
+                _videoDurationProbesPending.TryRemove(filePath, out _);
+            }
+        });
+    }
+
+    private static long TryGetFileSize(FileInfo fileInfo)
+    {
+        try { return fileInfo.Length; }
+        catch { return 0; }
     }
 
     private static double ReadFileDurationSeconds(string filePath)

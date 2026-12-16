@@ -7,6 +7,7 @@ using LibVLCSharp.Shared;
 using LibVLCSharp.Shared.Structures;
 using RemotePlay.Helpers;
 using RemotePlay.Models;
+using RemotePlay.Services;
 using System.Diagnostics.CodeAnalysis;
 
 namespace RemotePlay;
@@ -366,7 +367,14 @@ public partial class MainWindow
             _lastAudioTrackId = trackId;
         });
 
-    private void SetSubtitleTrack(int trackId) =>
+    private void SetSubtitleTrack(int trackId)
+    {
+        if (IsIsolatedVideoActive && _videoPlayerManager is { IsConnected: true } manager)
+        {
+            _ = SetIsolatedSubtitleTrackAsync(manager, trackId);
+            return;
+        }
+
         SetTrackSafe("subtitle track", () =>
         {
             _mediaPlayer.SetSpu(trackId);
@@ -376,6 +384,42 @@ public partial class MainWindow
             _preferredSubtitleApplied = true;
             SavePlaybackPreferences();
         });
+    }
+
+    private async Task SetIsolatedSubtitleTrackAsync(VideoPlayerProcessManager manager, int trackId)
+    {
+        try
+        {
+            if (!await manager.SendSetSubtitleTrackAsync(trackId).ConfigureAwait(false))
+            {
+                Logger.Error("[Video] Isolated player did not acknowledge subtitle track selection.");
+                return;
+            }
+
+            var status = await manager.GetStatusAsync().ConfigureAwait(false);
+            if (status?.CurrentSubtitleTrack != trackId)
+            {
+                Logger.Error($"[Video] Isolated player did not select subtitle track {trackId}.");
+                return;
+            }
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!ReferenceEquals(_videoPlayerManager, manager))
+                    return;
+
+                _subtitlesEnabled = trackId != -1;
+                if (trackId >= 0)
+                    _lastSubtitleTrackId = trackId;
+                _preferredSubtitleApplied = true;
+                SavePlaybackPreferences();
+            }, DispatcherPriority.Send).Task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("[Video] Subtitle track update error", ex);
+        }
+    }
 
     private void SeekToChapter(int chapterId)
     {
@@ -959,6 +1003,26 @@ public partial class MainWindow
             var activeVideoPath = isolatedStatus?.CurrentFilePath ?? _currentFilePath;
             var isolatedIsPlaying = isolatedStatus?.IsPlaying ?? !_isPaused;
             var videoActive = vlcActive || isolatedVideoActive;
+            var statusAudioTracks = isolatedVideoActive && isolatedStatus is not null
+                ? isolatedStatus.AudioTracks
+                    .Select(track => new TrackOption(
+                        track.Id,
+                        track.Name,
+                        GuessTrackLanguage(track.Name),
+                        TrackNameContains(track.Name, "forced"),
+                        TrackNameContains(track.Name, "default")))
+                    .ToArray()
+                : audioTracks;
+            var statusSubtitleTracks = isolatedVideoActive && isolatedStatus is not null
+                ? isolatedStatus.SubtitleTracks
+                    .Select(track => new TrackOption(
+                        track.Id,
+                        track.Name,
+                        GuessTrackLanguage(track.Name),
+                        TrackNameContains(track.Name, "forced"),
+                        TrackNameContains(track.Name, "default")))
+                    .ToArray()
+                : subtitleTracks;
 
             // When VLC is idle, fall back to the music player so that sync can
             // read IsPlaying / FilePath / position during music-only playback.
@@ -1006,8 +1070,8 @@ public partial class MainWindow
                 Zoom = _zoom,
                 SubtitlesEnabled = subtitlesEnabled,
                 HasSubtitles = isolatedVideoActive ? isolatedStatus?.HasSubtitles ?? hasSubtitles : hasSubtitles,
-                AudioTracks = audioTracks,
-                SubtitleTracks = subtitleTracks,
+                AudioTracks = statusAudioTracks,
+                SubtitleTracks = statusSubtitleTracks,
                 CurrentAudioTrackId = isolatedVideoActive ? isolatedStatus?.CurrentAudioTrack ?? currentAudioTrackId : currentAudioTrackId,
                 CurrentSubtitleTrackId = isolatedVideoActive ? isolatedStatus?.CurrentSubtitleTrack ?? currentSubtitleTrackId : currentSubtitleTrackId,
                 PreviousTitle = GetAdjacentVideoTitle(-1),

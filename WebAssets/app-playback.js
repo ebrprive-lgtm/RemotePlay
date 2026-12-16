@@ -2336,8 +2336,7 @@ function updateTrackControls(s) {
   if (eqWrap) eqWrap.style.display = playbackActive ? '' : 'none';
   if (playbackActive) _drawEqSparkline('eq-sparkline', s.eqPreset ?? -1);
   _syncEqWrapVisibility();
-  document.getElementById('options-card').style.display =
-    showAny || playbackActive ? 'flex' : 'none';
+  document.getElementById('options-card').style.display = showAny ? 'flex' : 'none';
   updateChapterMarkers(s);
   if (playbackActive) updateUpNext(s);
   else _clearUpNext();
@@ -3563,9 +3562,22 @@ async function browse(d, offset = 0, append = false, pushHistory = true, isLinke
     const nextData = await res.json();
     if (append && currentData) {
       currentData.files = [...(currentData.files || []), ...(nextData.files || [])];
+      const mergedFolders = new Map(
+        (currentData.folders || []).map((folder) => [
+          folder.isLink ? (folder.virtualPath || folder.dir) : folder.dir,
+          folder
+        ])
+      );
+      for (const folder of nextData.folders || []) {
+        const key = folder.isLink ? (folder.virtualPath || folder.dir) : folder.dir;
+        if (!mergedFolders.has(key)) mergedFolders.set(key, folder);
+      }
+      currentData.folders = [...mergedFolders.values()];
       currentData.offset = nextData.offset;
       currentData.limit = nextData.limit;
       currentData.totalFiles = nextData.totalFiles;
+      currentData.totalFilesIsEstimate = nextData.totalFilesIsEstimate;
+      currentData.nextOffset = nextData.nextOffset;
       currentData.hasMoreFiles = nextData.hasMoreFiles;
     } else currentData = nextData;
 

@@ -196,9 +196,13 @@ public sealed record StatusResponse : IpcMessage
     public bool HasSubtitles { get; init; }
     public int? CurrentAudioTrack { get; init; }
     public int? CurrentSubtitleTrack { get; init; }
+    public PlayerTrackOption[] AudioTracks { get; init; } = [];
+    public PlayerTrackOption[] SubtitleTracks { get; init; } = [];
     public string PlayerState { get; init; } = "Unknown";
     public string LastError { get; init; } = string.Empty;
 }
+
+public sealed record PlayerTrackOption(int Id, string Name);
 
 public sealed record AcknowledgmentResponse : IpcMessage
 {

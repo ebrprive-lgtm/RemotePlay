@@ -981,7 +981,9 @@
 .version-chip{font-size:.7rem;font-weight:600;color:var(--path-text,#6a7a9a);white-space:nowrap;letter-spacing:.03em;cursor:default;vertical-align:middle}
         #now-playing-bar{display:none;min-width:0;width:100%;flex-direction:column;gap:.6rem;background:linear-gradient(135deg,#0d0d1a,#151526);padding:.7rem;border:1px solid #30304a;border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,.38);-webkit-user-select:none;user-select:none;color:var(--player-text,#fff)}
         #now-playing-bar *{-webkit-user-select:none;user-select:none}
-        #player-poster
+        #player-summary{display:flex;align-items:flex-start;gap:.55rem;min-width:0}
+        .player-summary-content{flex:1;min-width:0}
+        .player-summary-actions{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;margin-top:.25rem}
         #player-title{font-size:.9rem;color:var(--player-text,#fff);font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
         .player-top{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:.7rem}
         .transport-controls{display:flex;gap:.45rem;align-items:stretch;justify-content:flex-end;flex-wrap:wrap}
@@ -1188,8 +1190,13 @@
         }
         .control-title{font-size:.68rem;color:var(--player-sub,#888);text-transform:uppercase;letter-spacing:.08em;font-weight:700}
         .control-actions{display:flex;gap:.35rem;flex-wrap:wrap;align-items:center}
-        .profile-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.35rem}
+        .player-profile-tools{display:flex;flex-direction:column;align-items:flex-end;gap:.1rem;min-width:0}
+        .player-profile-row{display:flex;align-items:center;gap:.4rem}
+        .player-profile-label{font-size:.72rem;color:var(--player-sub,#9ea2b8);white-space:nowrap}
+        .player-profile-instructions{font-size:.58rem;color:var(--player-sub,#888);white-space:nowrap}
+        .profile-grid{display:flex;gap:.2rem}
         .profile-btn{background:var(--player-chip-bg,#22263b);border:1px solid var(--player-chip-border,#3a3a57);color:var(--player-text,#cfd3e9);border-radius:8px;padding:.55rem .2rem;font-size:1.05rem;font-weight:900;cursor:pointer;position:relative;overflow:hidden;transition:background .15s,border-color .15s;-webkit-user-select:none;user-select:none}
+        .player-profile-row .profile-btn{min-width:1.9rem;padding:.27rem .4rem;font-size:.85rem;border-radius:6px}
         .profile-btn:hover,.profile-btn.active{background:var(--player-accent,#e94560);border-color:var(--player-accent,#e94560);color:#fff}
         @keyframes profile-save-flash{0%{opacity:0;transform:scale(.5)}40%{opacity:1;transform:scale(1.18)}80%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(.9)}}
         @keyframes profile-apply-flash{0%{opacity:0}25%{opacity:.85}75%{opacity:.85}100%{opacity:0}}
@@ -1308,6 +1315,7 @@
         #zoom{width:100%;accent-color:var(--player-accent,#3b82f6);cursor:pointer;min-height:24px}
         #volume-label,#brightness-label,#sharpness-label,#saturation-label,#zoom-label,#audio-boost-label{font-size:.9rem;color:var(--player-text,#ddd);min-width:42px;text-align:right;font-weight:600}
         @media (max-width:900px){header{grid-template-columns:1fr;gap:.5rem}#brand{align-items:flex-start}#nav-info{padding-top:0}.player-top{grid-template-columns:1fr}.transport-controls{justify-content:flex-start}#media-controls{grid-template-columns:1fr}.btn{padding:.62rem .85rem;font-size:.9rem}#now-playing-bar{max-height:70dvh;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:#333355 transparent}#music-media-controls .audio-filters-grid{grid-template-columns:1fr}#music-media-controls .audio-filter-control{padding:.4rem .45rem}}
+        @media (max-width:420px){.player-summary-actions{gap:.35rem}.player-profile-row{gap:.25rem}.player-profile-row .profile-btn{min-width:1.7rem;padding:.24rem .32rem}.player-profile-instructions{font-size:.56rem}}
         @media (max-width:900px){
           #radio-bar-volume,#radio-bar-boost,#music-bar-volume,#music-bar-boost{min-height:42px}
           .podcast-progress-row input{min-height:36px}

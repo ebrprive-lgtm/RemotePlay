@@ -41,10 +41,14 @@ internal static class LibraryIndexHelpers
     /// Returns <c>null</c> when the target cannot be resolved or when the target is a directory
     /// (folder links are browseable but not indexed as video files).
     /// </summary>
-    public static LibraryFile? BuildLibraryFileForLink(string root, string rplinkPath)
+    public static LibraryFile? BuildLibraryFileForLink(
+        string root,
+        string rplinkPath,
+        RplinkHelper.TargetLookupCache? targetLookupCache = null)
     {
-        var targetPath = RplinkHelper.TryReadTarget(rplinkPath);
-        if (targetPath is null)
+        var inspection = RplinkHelper.InspectTarget(rplinkPath, targetLookupCache, root);
+        if (inspection.Status != RplinkHelper.RplinkTargetStatus.Resolved
+            || inspection.ResolvedTarget is not { } targetPath)
             return null;
 
         if (Directory.Exists(targetPath))

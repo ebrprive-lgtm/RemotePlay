@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.ExceptionServices;
 using Xunit;
 using RemotePlay;
 
@@ -255,6 +256,25 @@ public class RplinkHelperTests : IDisposable
     }
 
     [Fact]
+    public void InspectTarget_WithLegacyFlatAnimePath_ResolvesToDecadeFolder()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "LegacyFlatAnimeLibrary");
+        var masterAnime = Path.Combine(libraryRoot, "@Master.Anime");
+        var animeName = "2019 - AnimeTitle";
+        var decadeTarget = Path.Combine(masterAnime, "2010s", animeName);
+        var linkPath = Path.Combine(libraryRoot, "Links", "anime-link.rplink");
+        Directory.CreateDirectory(decadeTarget);
+        Directory.CreateDirectory(Path.GetDirectoryName(linkPath)!);
+        File.WriteAllText(linkPath, Path.Combine(masterAnime, animeName));
+
+        var inspection = RplinkHelper.InspectTarget(linkPath);
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(decadeTarget, inspection.ResolvedTarget);
+        Assert.True(RplinkHelper.IsTargetFolder(linkPath));
+    }
+
+    [Fact]
     public void InspectTarget_DoesNotResolveLegacyMovieNameOutsideMasterFolder()
     {
         var libraryRoot = Path.Combine(_tempDir, "UnrelatedMovieLibrary");
@@ -296,7 +316,7 @@ public class RplinkHelperTests : IDisposable
     {
         var libraryRoot = Path.Combine(_tempDir, "DecadeSeriesLibrary");
         var masterSeries = Path.Combine(libraryRoot, "@Master.Series");
-        var links = Path.Combine(libraryRoot, "Links");
+        var links = Path.Combine(libraryRoot, "Genres", "Action", "Movies");
         var seriesName = "1942 - SeriesTitle";
         var seriesTarget = Path.Combine(masterSeries, "1940s", seriesName);
         Directory.CreateDirectory(seriesTarget);
@@ -307,6 +327,111 @@ public class RplinkHelperTests : IDisposable
 
         Assert.Equal(seriesTarget, RplinkHelper.TryReadTarget(linkPath));
         Assert.True(RplinkHelper.IsTargetFolder(linkPath));
+    }
+
+    [Fact]
+    public void InspectTarget_WithSeriesDirective_FallsBackToAnimeLibrary()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "AnimeSeriesLibrary");
+        var animeTarget = Path.Combine(libraryRoot, "@Master.Anime", "1980s", "1984 - Anime Series");
+        var links = Path.Combine(libraryRoot, "Links");
+        Directory.CreateDirectory(animeTarget);
+        Directory.CreateDirectory(links);
+
+        var linkPath = Path.Combine(links, "1984 - Anime Series.rplink");
+        File.WriteAllText(linkPath, "@Series");
+
+        var inspection = RplinkHelper.InspectTarget(linkPath, new RplinkHelper.TargetLookupCache());
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(animeTarget, inspection.ResolvedTarget);
+        Assert.True(RplinkHelper.IsTargetFolder(linkPath));
+    }
+
+    [Fact]
+    public void InspectTarget_WithSeriesInBothLibraries_PrefersMasterSeries()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "SeriesPriorityLibrary");
+        var seriesTarget = Path.Combine(libraryRoot, "@Master.Series", "Shared Series");
+        var animeTarget = Path.Combine(libraryRoot, "@Master.Anime", "Shared Series");
+        var links = Path.Combine(libraryRoot, "Links");
+        Directory.CreateDirectory(seriesTarget);
+        Directory.CreateDirectory(animeTarget);
+        Directory.CreateDirectory(links);
+
+        var linkPath = Path.Combine(links, "Shared Series.rplink");
+        File.WriteAllText(linkPath, "@Series");
+
+        var inspection = RplinkHelper.InspectTarget(linkPath);
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(seriesTarget, inspection.ResolvedTarget);
+    }
+
+    [Fact]
+    public void InspectTarget_WithNestedConfiguredRoot_UsesAncestorMasterLibraries()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "NestedConfiguredRootLibrary");
+        var configuredRoot = Path.Combine(libraryRoot, "Genres");
+        var seriesTarget = Path.Combine(libraryRoot, "@Master.Series", "2010s", "2014 - Gotham");
+        var linkDirectory = Path.Combine(configuredRoot, "Action", "Movies");
+        Directory.CreateDirectory(seriesTarget);
+        Directory.CreateDirectory(linkDirectory);
+
+        var linkPath = Path.Combine(linkDirectory, "2014 - Gotham.rplink");
+        File.WriteAllText(linkPath, "@Series");
+
+        var inspection = RplinkHelper.InspectTarget(
+            linkPath,
+            new RplinkHelper.TargetLookupCache(),
+            configuredRoot);
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(seriesTarget, inspection.ResolvedTarget);
+    }
+
+    [Fact]
+    public void InspectTarget_MissingSeriesPathDoesNotThrowDirectoryNotFound()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "MissingSeriesRootLibrary");
+        var configuredRoot = Path.Combine(libraryRoot, "Genres");
+        var masterMovies = Path.Combine(libraryRoot, "@Master.Movies");
+        var linkDirectory = Path.Combine(configuredRoot, "Action", "Movies");
+        Directory.CreateDirectory(masterMovies);
+        Directory.CreateDirectory(linkDirectory);
+
+        var linkPath = Path.Combine(linkDirectory, "2022 - Naomi.rplink");
+        File.WriteAllText(linkPath, "@Series");
+        var missingSeriesRoot = Path.Combine(libraryRoot, "@Master.Series");
+        var threwDirectoryNotFound = false;
+        EventHandler<FirstChanceExceptionEventArgs> firstChanceHandler = (_, args) =>
+        {
+            if (args.Exception is DirectoryNotFoundException exception
+                && exception.Message.Contains(missingSeriesRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                threwDirectoryNotFound = true;
+            }
+        };
+
+        RplinkHelper.RplinkTargetInspection inspection;
+        AppDomain.CurrentDomain.FirstChanceException += firstChanceHandler;
+        try
+        {
+            inspection = RplinkHelper.InspectTarget(
+                linkPath,
+                new RplinkHelper.TargetLookupCache(),
+                configuredRoot);
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= firstChanceHandler;
+        }
+
+        Assert.False(threwDirectoryNotFound);
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Missing, inspection.Status);
+        Assert.Equal(
+            Path.Combine(missingSeriesRoot, "2020s", "2022 - Naomi"),
+            inspection.ResolvedTarget);
     }
 
     [Fact]
@@ -442,6 +567,52 @@ public class RplinkHelperTests : IDisposable
     }
 
     [Fact]
+    public void InspectTarget_YearPrefixedMovieInMoviesFolderSkipsRecursiveSeriesLookup()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "YearPrefixedMovieFolderLibrary");
+        var masterSeries = Path.Combine(libraryRoot, "@Master.Series");
+        var masterAnime = Path.Combine(libraryRoot, "@Master.Anime");
+        var masterMovies = Path.Combine(libraryRoot, "@Master.Movies");
+        var links = Path.Combine(libraryRoot, "Genres", "Action", "Movies");
+        var movieName = "1958 - The Vikings";
+        var moviePath = Path.Combine(masterMovies, "1950s", movieName + ".mkv");
+        var linkPath = Path.Combine(links, movieName + ".rplink");
+        Directory.CreateDirectory(masterSeries);
+        Directory.CreateDirectory(masterAnime);
+        Directory.CreateDirectory(Path.GetDirectoryName(moviePath)!);
+        Directory.CreateDirectory(links);
+        File.WriteAllText(moviePath, "movie");
+        File.WriteAllText(linkPath, string.Empty);
+
+        var recursiveSeriesLookupStarted = false;
+        void CaptureLookupLog(string level, string category, string line)
+        {
+            if (category == "RplinkLookup"
+                && line.Contains("Recursive series lookup started:", StringComparison.Ordinal)
+                && (line.Contains(masterSeries, StringComparison.OrdinalIgnoreCase)
+                    || line.Contains(masterAnime, StringComparison.OrdinalIgnoreCase)))
+            {
+                recursiveSeriesLookupStarted = true;
+            }
+        }
+
+        Logger.LineWritten += CaptureLookupLog;
+        RplinkHelper.RplinkTargetInspection inspection;
+        try
+        {
+            inspection = RplinkHelper.InspectTarget(linkPath, new RplinkHelper.TargetLookupCache());
+        }
+        finally
+        {
+            Logger.LineWritten -= CaptureLookupLog;
+        }
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(moviePath, inspection.ResolvedTarget);
+        Assert.False(recursiveSeriesLookupStarted);
+    }
+
+    [Fact]
     public void TryReadTarget_WithEmptyLink_FindsNestedSeriesBeforeMovie()
     {
         var libraryRoot = Path.Combine(_tempDir, "AutoNestedSeriesLibrary");
@@ -547,6 +718,71 @@ public class RplinkHelperTests : IDisposable
 
         Assert.Equal(RplinkHelper.RplinkTargetStatus.Missing, inspection.Status);
         Assert.Equal(missingPath, inspection.ResolvedTarget);
+    }
+
+    [Fact]
+    public void InspectTarget_WithCachedMovieFallback_ResolvesNestedTarget()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "CachedMovieLibrary");
+        var movieDirectory = Path.Combine(libraryRoot, "@Master.Movies");
+        var nestedMovie = Path.Combine(movieDirectory, "Archive", "Cached Movie.mkv");
+        var linksDirectory = Path.Combine(libraryRoot, "Links");
+        Directory.CreateDirectory(Path.GetDirectoryName(nestedMovie)!);
+        Directory.CreateDirectory(linksDirectory);
+        File.WriteAllText(nestedMovie, "data");
+
+        var linkPath = Path.Combine(linksDirectory, "Cached Movie.rplink");
+        File.WriteAllText(linkPath, "@Movie");
+        var cache = new RplinkHelper.TargetLookupCache();
+
+        var inspection = RplinkHelper.InspectTarget(linkPath, cache);
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(nestedMovie, inspection.ResolvedTarget);
+    }
+
+    [Fact]
+    public void TargetLookupCache_ClearRefreshesWarmedMasterLibrarySnapshot()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "WarmedMovieLibrary");
+        var masterSeries = Path.Combine(libraryRoot, "@Master.Series");
+        var masterAnime = Path.Combine(libraryRoot, "@Master.Anime");
+        var masterMovies = Path.Combine(libraryRoot, "@Master.Movies");
+        Directory.CreateDirectory(masterSeries);
+        Directory.CreateDirectory(masterAnime);
+        Directory.CreateDirectory(masterMovies);
+        var cache = new RplinkHelper.TargetLookupCache();
+
+        cache.WarmUp(libraryRoot);
+
+        var addedMovie = Path.Combine(masterMovies, "Archive", "Added Movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(addedMovie)!);
+        File.WriteAllText(addedMovie, "data");
+        Assert.Null(cache.FindMatchingMovieFile(masterMovies, "Added Movie", out _));
+
+        cache.Clear();
+
+        Assert.Equal(addedMovie, cache.FindMatchingMovieFile(masterMovies, "Added Movie", out _));
+    }
+
+    [Fact]
+    public void InspectTarget_WithCachedSeriesFallback_ResolvesNestedTarget()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "CachedSeriesLibrary");
+        var seriesDirectory = Path.Combine(libraryRoot, "@Master.Series");
+        var nestedSeries = Path.Combine(seriesDirectory, "Archive", "Cached Series");
+        var linksDirectory = Path.Combine(libraryRoot, "Links");
+        Directory.CreateDirectory(nestedSeries);
+        Directory.CreateDirectory(linksDirectory);
+
+        var linkPath = Path.Combine(linksDirectory, "Cached Series.rplink");
+        File.WriteAllText(linkPath, "@Series");
+        var cache = new RplinkHelper.TargetLookupCache();
+
+        var inspection = RplinkHelper.InspectTarget(linkPath, cache);
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.Resolved, inspection.Status);
+        Assert.Equal(nestedSeries, inspection.ResolvedTarget);
     }
 
     [Fact]

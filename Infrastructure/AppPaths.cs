@@ -43,6 +43,7 @@ internal static class AppPaths
 
     public static string ThumbnailCacheDirectory => Path.Combine(UserDataDirectory, "thumbnail-cache");
     public static string LibraryIndexCacheFile => Path.Combine(UserDataDirectory, "library-index.json");
+    public static string BrowseCatalogFile => Path.Combine(UserDataDirectory, "browse-catalog.sqlite3");
     public static string MusicIndexCacheFile    => Path.Combine(UserDataDirectory, "music-index.json");
     public static string M3uIndexCacheFile      => Path.Combine(UserDataDirectory, "m3u-index.json");
     public static string LiveTvCatalogCacheFile => Path.Combine(UserDataDirectory, "live-tv-catalog.json");

@@ -78,6 +78,7 @@ internal sealed partial class WebServer
             LibraryRescanDelayMinutes   = dto.LibraryRescanDelayMinutes   ?? _config.LibraryRescanDelayMinutes,
             EnableThumbnailGeneration   = dto.EnableThumbnailGeneration   ?? _config.EnableThumbnailGeneration,
             LibraryPageSize             = dto.LibraryPageSize             ?? _config.LibraryPageSize,
+            EnableLibraryPaging         = dto.EnableLibraryPaging         ?? _config.EnableLibraryPaging,
             IgnoredLibraryFolders       = ParseCommaSeparated(dto.IgnoredLibraryFolders, _config.IgnoredLibraryFolders),
             VideoFileExtensions         = ParseCommaSeparated(dto.VideoFileExtensions,   _config.VideoFileExtensions),
             MusicFileExtensions         = ParseCommaSeparated(dto.MusicFileExtensions,   _config.MusicFileExtensions),
@@ -104,13 +105,18 @@ internal sealed partial class WebServer
             StartWithWindows            = dto.StartWithWindows            ?? _config.StartWithWindows,
             UseTrayIcon                 = dto.UseTrayIcon                 ?? _config.UseTrayIcon,
         };
+        var libraryScanConfigurationChanged =
+            !_config.AllResolvedMoviesPaths.SequenceEqual(updated.AllResolvedMoviesPaths, StringComparer.OrdinalIgnoreCase)
+            || !_config.EffectiveIgnoredLibraryFolders.SequenceEqual(updated.EffectiveIgnoredLibraryFolders, StringComparer.OrdinalIgnoreCase)
+            || !_config.EffectiveVideoFileExtensions.SequenceEqual(updated.EffectiveVideoFileExtensions, StringComparer.OrdinalIgnoreCase)
+            || !_config.NetworkShareCredentials.SequenceEqual(updated.NetworkShareCredentials);
 
         try
         {
             _callbacks.SaveSettings(updated);
             _config = updated;  // keep WebServer's own reference in sync
-            // Rescan the library immediately so the video domain reflects the new path.
-            StartLibraryIndexRefresh(force: true);
+            if (libraryScanConfigurationChanged)
+                StartLibraryIndexRefresh(force: true);
         }
         catch (Exception ex)
         {
@@ -308,6 +314,7 @@ internal sealed partial class WebServer
         LibraryRescanDelayMinutes   = c.LibraryRescanDelayMinutes,
         EnableThumbnailGeneration   = c.EnableThumbnailGeneration,
         LibraryPageSize             = c.LibraryPageSize,
+        EnableLibraryPaging         = c.EnableLibraryPaging,
         IgnoredLibraryFolders       = string.Join(", ", c.IgnoredLibraryFolders),
         VideoFileExtensions         = string.Join(", ", c.VideoFileExtensions),
         MusicFileExtensions         = string.Join(", ", c.MusicFileExtensions),
@@ -359,6 +366,7 @@ internal sealed partial class WebServer
         public int?     LibraryRescanDelayMinutes   { get; set; }
         public bool?    EnableThumbnailGeneration   { get; set; }
         public int?     LibraryPageSize             { get; set; }
+        public bool?    EnableLibraryPaging         { get; set; }
         public string?  IgnoredLibraryFolders       { get; set; }
         public string?  VideoFileExtensions         { get; set; }
         public string?  MusicFileExtensions         { get; set; }

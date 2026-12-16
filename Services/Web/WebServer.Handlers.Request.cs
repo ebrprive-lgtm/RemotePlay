@@ -86,7 +86,11 @@ internal sealed partial class WebServer
     {
         var req = ctx.Request;
         var urlPath = req.Url?.AbsolutePath ?? "/";
-        _lastRequestUtc = DateTimeOffset.UtcNow;
+        if (!IsPollingPath(urlPath)
+            && !req.HttpMethod.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase))
+        {
+            Interlocked.Exchange(ref _lastRequestUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
 
         ctx.Response.AddHeader("Access-Control-Allow-Origin", "*");
 
@@ -202,7 +206,37 @@ internal sealed partial class WebServer
 
             case "/api/rescan":
                 StartLibraryIndexRefresh(force: true);
-                TrySendResponse(ctx, 200, "application/json", JsonSerializer.Serialize(new { ok = true, scan = GetLibraryScanStatus() }));
+                var browseCatalogBuildStarted = StartBrowseCatalogBuild();
+                TrySendResponse(ctx, 200, "application/json", JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    scan = GetLibraryScanStatus(),
+                    browseCatalogBuildStarted,
+                }));
+                break;
+
+            case "/api/browse-catalog/status":
+                TrySendResponse(ctx, 200, "application/json", JsonSerializer.Serialize(GetBrowseCatalogBuildStatus()));
+                break;
+
+            case "/api/browse-catalog/build":
+                if (!string.Equals(ctx.Request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    TrySendResponse(ctx, 405, "text/plain", "Method Not Allowed");
+                    break;
+                }
+
+                var started = StartBrowseCatalogBuild();
+                TrySendResponse(
+                    ctx,
+                    200,
+                    "application/json",
+                    JsonSerializer.Serialize(new
+                    {
+                        started,
+                        message = started ? "Bulk browse catalog build started." : "A bulk browse catalog build is already running.",
+                        status = GetBrowseCatalogBuildStatus(),
+                    }));
                 break;
 
             case "/api/restart":

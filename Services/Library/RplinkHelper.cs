@@ -1,13 +1,16 @@
 using System.Globalization;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.ExceptionServices;
 
 namespace RemotePlay;
 
 /// <summary>Helpers for the <c>.rplink</c> file format — a single-line text file whose content is a
 /// target path or a library directive such as <c>@Series</c> or <c>@Movie</c>. Empty links are
-/// inferred by searching for a same-name series folder under <c>@Master.Series</c> before searching
-/// for a same-name video file under <c>@Master.Movies</c>. Year-prefixed names also search their
-/// corresponding decade folders, including legacy concrete paths to the old flat master layout.</summary>
+/// inferred by searching for a same-name folder under <c>@Master.Series</c>, then
+/// <c>@Master.Anime</c>, before searching for a same-name video file under <c>@Master.Movies</c>.
+/// Year-prefixed names also search their corresponding decade folders, including legacy concrete
+/// paths to the old flat master layout.</summary>
 internal static class RplinkHelper
 {
     public const string Extension = ".rplink";
@@ -24,6 +27,197 @@ internal static class RplinkHelper
         RplinkTargetStatus Status,
         string? ResolvedTarget,
         string? Details);
+
+    /// <summary>Shares recursive movie and series lookups across a library scan.</summary>
+    internal sealed class TargetLookupCache
+    {
+        private readonly CancellationToken _cancellationToken;
+        private readonly object _gate = new();
+        private readonly Dictionary<string, MovieLookup> _movieLookups = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, SeriesLookup> _seriesLookups = new(StringComparer.OrdinalIgnoreCase);
+
+        internal TargetLookupCache(CancellationToken cancellationToken = default) =>
+            _cancellationToken = cancellationToken;
+
+        internal string? FindMatchingMovieFile(string movieDirectory, string movieName, out string? error)
+        {
+            lock (_gate)
+            {
+                var lookup = GetMovieLookup(movieDirectory);
+                error = lookup.Error;
+                return lookup.Paths.TryGetValue(movieName, out var targetPath) ? targetPath : null;
+            }
+        }
+
+        internal string? FindMatchingSeriesDirectory(string seriesDirectory, string seriesName)
+        {
+            lock (_gate)
+            {
+                var lookup = GetSeriesLookup(seriesDirectory);
+                lookup.Error?.Throw();
+                return lookup.Paths.TryGetValue(seriesName, out var targetPath) ? targetPath : null;
+            }
+        }
+
+        internal void Clear()
+        {
+            lock (_gate)
+            {
+                _movieLookups.Clear();
+                _seriesLookups.Clear();
+            }
+        }
+
+        internal void WarmUp(string libraryRoot)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(libraryRoot);
+            var masterLibraryRoot = FindMasterLibraryRoot(libraryRoot);
+            if (masterLibraryRoot is null)
+                return;
+
+            lock (_gate)
+            {
+                _ = GetSeriesLookup(Path.Combine(masterLibraryRoot, "@Master.Series"));
+                _ = GetSeriesLookup(Path.Combine(masterLibraryRoot, "@Master.Anime"));
+                _ = GetMovieLookup(Path.Combine(masterLibraryRoot, "@Master.Movies"));
+            }
+        }
+
+        private MovieLookup GetMovieLookup(string movieDirectory)
+        {
+            if (_movieLookups.TryGetValue(movieDirectory, out var cached))
+                return cached;
+
+            Logger.Info("RplinkLookup", $"Recursive movie lookup started: directory='{movieDirectory}'.");
+            var stopwatch = Stopwatch.StartNew();
+            var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var scannedFileCount = 0;
+            string? error = null;
+            var outcome = "completed";
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(movieDirectory, "*", SearchOption.AllDirectories))
+                {
+                    _cancellationToken.ThrowIfCancellationRequested();
+                    scannedFileCount++;
+                    if (!MovieScanner.IsSupportedVideoFile(path))
+                        continue;
+
+                    AddPreferredPath(paths, Path.GetFileNameWithoutExtension(path), path);
+                }
+            }
+            catch (DirectoryNotFoundException)
+            {
+                outcome = "directory-not-found";
+            }
+            catch (FileNotFoundException)
+            {
+                outcome = "file-not-found";
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                paths.Clear();
+                error = BuildErrorDetails(ex);
+                outcome = nameof(UnauthorizedAccessException);
+            }
+            catch (IOException ex)
+            {
+                paths.Clear();
+                error = BuildErrorDetails(ex);
+                outcome = ex.GetType().Name;
+            }
+
+            var lookup = new MovieLookup(paths, error);
+            _movieLookups.Add(movieDirectory, lookup);
+            stopwatch.Stop();
+            Logger.Info(
+                "RplinkLookup",
+                $"Recursive movie lookup completed: directory='{movieDirectory}', outcome={outcome}, "
+                    + $"scannedFiles={scannedFileCount}, matchedMovies={paths.Count}, elapsedMs={stopwatch.ElapsedMilliseconds}.");
+            return lookup;
+        }
+
+        private SeriesLookup GetSeriesLookup(string seriesDirectory)
+        {
+            if (_seriesLookups.TryGetValue(seriesDirectory, out var cached))
+                return cached;
+
+            if (!Directory.Exists(seriesDirectory))
+            {
+                var missingLookup = new SeriesLookup(
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    Error: null);
+                _seriesLookups.Add(seriesDirectory, missingLookup);
+                return missingLookup;
+            }
+
+            Logger.Info("RplinkLookup", $"Recursive series lookup started: directory='{seriesDirectory}'.");
+            var stopwatch = Stopwatch.StartNew();
+            var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var scannedDirectoryCount = 0;
+            ExceptionDispatchInfo? error = null;
+            var outcome = "completed";
+            try
+            {
+                foreach (var path in Directory.EnumerateDirectories(seriesDirectory, "*", SearchOption.AllDirectories))
+                {
+                    _cancellationToken.ThrowIfCancellationRequested();
+                    scannedDirectoryCount++;
+                    AddPreferredPath(paths, Path.GetFileName(path), path);
+                }
+            }
+            catch (DirectoryNotFoundException)
+            {
+                outcome = "directory-not-found";
+            }
+            catch (FileNotFoundException)
+            {
+                outcome = "file-not-found";
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                paths.Clear();
+                error = ExceptionDispatchInfo.Capture(ex);
+                outcome = nameof(UnauthorizedAccessException);
+            }
+            catch (IOException ex)
+            {
+                paths.Clear();
+                error = ExceptionDispatchInfo.Capture(ex);
+                outcome = ex.GetType().Name;
+            }
+
+            var lookup = new SeriesLookup(paths, error);
+            _seriesLookups.Add(seriesDirectory, lookup);
+            stopwatch.Stop();
+            Logger.Info(
+                "RplinkLookup",
+                $"Recursive series lookup completed: directory='{seriesDirectory}', outcome={outcome}, "
+                    + $"scannedDirectories={scannedDirectoryCount}, matchedSeries={paths.Count}, elapsedMs={stopwatch.ElapsedMilliseconds}.");
+            return lookup;
+        }
+
+        private static void AddPreferredPath(Dictionary<string, string> paths, string name, string path)
+        {
+            if (string.IsNullOrEmpty(name) ||
+                !paths.TryGetValue(name, out var currentPath) ||
+                ComparePaths(path, currentPath) < 0)
+            {
+                paths[name] = path;
+            }
+        }
+
+        private static int ComparePaths(string left, string right)
+        {
+            var comparison = StringComparer.OrdinalIgnoreCase.Compare(left, right);
+            return comparison != 0
+                ? comparison
+                : StringComparer.Ordinal.Compare(left, right);
+        }
+
+        private sealed record MovieLookup(Dictionary<string, string> Paths, string? Error);
+        private sealed record SeriesLookup(Dictionary<string, string> Paths, ExceptionDispatchInfo? Error);
+    }
 
     /// <summary>Returns true when the file path has the <c>.rplink</c> extension.</summary>
     public static bool IsRplinkFile(string path) =>
@@ -77,6 +271,18 @@ internal static class RplinkHelper
         // We also check on disk when possible.
         if (Directory.Exists(raw)) return true;
         if (File.Exists(raw)) return false;
+        if (MovieScanner.IsSupportedVideoFile(raw)) return false;
+
+        if (raw.Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries)
+            .Any(segment =>
+                string.Equals(segment, "@Master.Series", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(segment, "@Master.Anime", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
         return string.IsNullOrEmpty(Path.GetExtension(raw));
     }
 
@@ -92,13 +298,21 @@ internal static class RplinkHelper
     }
 
     internal static RplinkTargetInspection InspectTarget(string rplinkPath)
+        => InspectTarget(rplinkPath, targetLookupCache: null, knownLibraryRoot: null);
+
+    internal static RplinkTargetInspection InspectTarget(
+        string rplinkPath,
+        TargetLookupCache? targetLookupCache,
+        string? knownLibraryRoot = null)
     {
         if (!TryResolveTargetPath(
             rplinkPath,
             out var targetPath,
             out var resolveError,
-            out _,
-            out var missingMovieTarget))
+            out var isSeriesTarget,
+            out var missingMovieTarget,
+            targetLookupCache,
+            knownLibraryRoot))
             return new(RplinkTargetStatus.UnreadableLink, null, resolveError);
 
         if (missingMovieTarget)
@@ -107,6 +321,9 @@ internal static class RplinkHelper
                 ? new(RplinkTargetStatus.Missing, targetPath, null)
                 : new(RplinkTargetStatus.InaccessibleTarget, targetPath, resolveError);
         }
+
+        if (isSeriesTarget && !Directory.Exists(targetPath))
+            return new(RplinkTargetStatus.Missing, targetPath, null);
 
         if (File.Exists(targetPath) || Directory.Exists(targetPath))
             return new(RplinkTargetStatus.Resolved, targetPath, null);
@@ -178,7 +395,9 @@ internal static class RplinkHelper
         out string targetPath,
         out string? error,
         out bool isSeriesTarget,
-        out bool missingMovieTarget)
+        out bool missingMovieTarget,
+        TargetLookupCache? targetLookupCache = null,
+        string? knownLibraryRoot = null)
     {
         targetPath = string.Empty;
         error = null;
@@ -195,7 +414,7 @@ internal static class RplinkHelper
             raw = raw.Trim('"');
             if (string.IsNullOrWhiteSpace(raw))
             {
-                var libraryRoot = ResolveAtPrefixRoot(rplinkPath);
+                var libraryRoot = ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot);
                 if (string.IsNullOrEmpty(libraryRoot))
                 {
                     error = "Link root is unavailable for empty-link target inference.";
@@ -203,7 +422,44 @@ internal static class RplinkHelper
                 }
 
                 var linkName = Path.GetFileNameWithoutExtension(rplinkPath);
-                var seriesResolution = ResolveSeriesTarget(libraryRoot, linkName);
+                var isYearPrefixedMovieFolderLink =
+                    string.Equals(
+                        Path.GetFileName(Path.GetDirectoryName(rplinkPath)),
+                        "Movies",
+                        StringComparison.OrdinalIgnoreCase)
+                    && GetDecadeFolderName(linkName) is not null;
+                if (isYearPrefixedMovieFolderLink)
+                {
+                    // Keep exact and decade-organized series matches first, but avoid a full
+                    // recursive series scan when this Movies folder has a canonical movie match.
+                    var directSeriesResolution = ResolveSeriesTarget(
+                        libraryRoot,
+                        linkName,
+                        targetLookupCache,
+                        searchNested: false);
+                    if (directSeriesResolution.Exists)
+                    {
+                        targetPath = directSeriesResolution.TargetPath;
+                        isSeriesTarget = true;
+                        return true;
+                    }
+
+                    var movieResolved = TryResolveMovieTarget(
+                        libraryRoot,
+                        linkName,
+                        out var expectedMovieTarget,
+                        out var movieResolveError,
+                        out var missingExpectedMovie,
+                        targetLookupCache,
+                        searchNested: false);
+                    if (movieResolved && movieResolveError is null && !missingExpectedMovie)
+                    {
+                        targetPath = expectedMovieTarget;
+                        return true;
+                    }
+                }
+
+                var seriesResolution = ResolveSeriesTarget(libraryRoot, linkName, targetLookupCache);
                 if (seriesResolution.Exists)
                 {
                     targetPath = seriesResolution.TargetPath;
@@ -216,12 +472,13 @@ internal static class RplinkHelper
                     linkName,
                     out targetPath,
                     out error,
-                    out missingMovieTarget);
+                    out missingMovieTarget,
+                    targetLookupCache);
             }
 
             if (string.Equals(raw, "@Series", StringComparison.OrdinalIgnoreCase))
             {
-                var libraryRoot = ResolveAtPrefixRoot(rplinkPath);
+                var libraryRoot = ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot);
                 if (string.IsNullOrEmpty(libraryRoot))
                 {
                     error = "Link root is unavailable for the @Series target.";
@@ -230,7 +487,8 @@ internal static class RplinkHelper
 
                 var seriesResolution = ResolveSeriesTarget(
                     libraryRoot,
-                    Path.GetFileNameWithoutExtension(rplinkPath));
+                    Path.GetFileNameWithoutExtension(rplinkPath),
+                    targetLookupCache);
                 isSeriesTarget = true;
                 targetPath = seriesResolution.TargetPath;
                 return true;
@@ -238,7 +496,7 @@ internal static class RplinkHelper
 
             if (string.Equals(raw, "@Movie", StringComparison.OrdinalIgnoreCase))
             {
-                var libraryRoot = ResolveAtPrefixRoot(rplinkPath);
+                var libraryRoot = ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot);
                 if (string.IsNullOrEmpty(libraryRoot))
                 {
                     error = "Link root is unavailable for the @Movie target.";
@@ -250,15 +508,16 @@ internal static class RplinkHelper
                     Path.GetFileNameWithoutExtension(rplinkPath),
                     out targetPath,
                     out error,
-                    out missingMovieTarget);
+                    out missingMovieTarget,
+                    targetLookupCache);
             }
 
             // Handle anchored paths with "@" prefix.
-            // Prefer the nearest ancestor that contains @Master.Movies or @Master.Series
-            // (library root), then fall back to the drive/share root.
+            // Prefer the nearest ancestor that contains a master library directory,
+            // then fall back to the drive/share root.
             if (raw.StartsWith("@\\") || raw.StartsWith("@/"))
             {
-                var atRoot = ResolveAtPrefixRoot(rplinkPath);
+                var atRoot = ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot);
                 if (string.IsNullOrEmpty(atRoot))
                 {
                     error = "Link root is unavailable for @-prefixed target.";
@@ -282,6 +541,10 @@ internal static class RplinkHelper
             }
 
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -315,7 +578,11 @@ internal static class RplinkHelper
         var isSeriesCandidate = string.Equals(
             masterDirectoryName,
             "@Master.Series",
-            StringComparison.OrdinalIgnoreCase);
+            StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                masterDirectoryName,
+                "@Master.Anime",
+                StringComparison.OrdinalIgnoreCase);
 
         if (!isMovieTarget && !isSeriesCandidate)
             return false;
@@ -347,7 +614,9 @@ internal static class RplinkHelper
         string movieName,
         out string targetPath,
         out string? error,
-        out bool missingMovieTarget)
+        out bool missingMovieTarget,
+        TargetLookupCache? targetLookupCache,
+        bool searchNested = true)
     {
         var movieDirectory = Path.Combine(libraryRoot, "@Master.Movies");
         var movieDirectories = new List<string> { movieDirectory };
@@ -397,12 +666,17 @@ internal static class RplinkHelper
             }
         }
 
+        if (!searchNested)
+            return true;
+
         try
         {
-            var movieTarget = FindMatchingMovieFile(
-                movieDirectory,
-                movieName,
-                SearchOption.AllDirectories);
+            var movieTarget = targetLookupCache is null
+                ? FindMatchingMovieFile(movieDirectory, movieName, SearchOption.AllDirectories)
+                : targetLookupCache.FindMatchingMovieFile(movieDirectory, movieName, out error);
+
+            if (error is not null)
+                return true;
 
             if (movieTarget is not null)
             {
@@ -449,9 +723,32 @@ internal static class RplinkHelper
 
     private static (string TargetPath, bool Exists) ResolveSeriesTarget(
         string libraryRoot,
-        string seriesName)
+        string seriesName,
+        TargetLookupCache? targetLookupCache,
+        bool searchNested = true)
     {
-        var seriesDirectory = Path.Combine(libraryRoot, "@Master.Series");
+        var seriesTarget = ResolveSeriesTargetInDirectory(
+            Path.Combine(libraryRoot, "@Master.Series"),
+            seriesName,
+            targetLookupCache,
+            searchNested);
+        if (seriesTarget.Exists)
+            return seriesTarget;
+
+        var animeTarget = ResolveSeriesTargetInDirectory(
+            Path.Combine(libraryRoot, "@Master.Anime"),
+            seriesName,
+            targetLookupCache,
+            searchNested);
+        return animeTarget.Exists ? animeTarget : seriesTarget;
+    }
+
+    private static (string TargetPath, bool Exists) ResolveSeriesTargetInDirectory(
+        string seriesDirectory,
+        string seriesName,
+        TargetLookupCache? targetLookupCache,
+        bool searchNested)
+    {
         var directTarget = Path.Combine(seriesDirectory, seriesName);
         if (Directory.Exists(directTarget))
             return (directTarget, true);
@@ -465,6 +762,17 @@ internal static class RplinkHelper
                 return (decadeTarget, true);
 
             fallbackTarget = decadeTarget;
+        }
+
+        if (!searchNested)
+            return (fallbackTarget, false);
+
+        if (targetLookupCache is not null)
+        {
+            var nestedTarget = targetLookupCache.FindMatchingSeriesDirectory(seriesDirectory, seriesName);
+            return nestedTarget is not null
+                ? (nestedTarget, true)
+                : (fallbackTarget, false);
         }
 
         try
@@ -492,7 +800,7 @@ internal static class RplinkHelper
         return (fallbackTarget, false);
     }
 
-    private static string? GetDecadeFolderName(string name)
+    internal static string? GetDecadeFolderName(string name)
     {
         if (name.Length < 4 ||
             name[0] is < '0' or > '9' ||
@@ -515,13 +823,20 @@ internal static class RplinkHelper
     private static string? ResolveAtPrefixRoot(string rplinkPath)
     {
         var linkDirectory = Path.GetDirectoryName(Path.GetFullPath(rplinkPath));
-        var current = linkDirectory;
+        return FindMasterLibraryRoot(linkDirectory ?? string.Empty)
+            ?? Path.GetPathRoot(Path.GetFullPath(rplinkPath));
+    }
+
+    private static string? FindMasterLibraryRoot(string startingDirectory)
+    {
+        var current = Path.GetFullPath(startingDirectory);
 
         while (!string.IsNullOrWhiteSpace(current))
         {
             var hasMasterMovies = Directory.Exists(Path.Combine(current, "@Master.Movies"));
             var hasMasterSeries = Directory.Exists(Path.Combine(current, "@Master.Series"));
-            if (hasMasterMovies || hasMasterSeries)
+            var hasMasterAnime = Directory.Exists(Path.Combine(current, "@Master.Anime"));
+            if (hasMasterMovies || hasMasterSeries || hasMasterAnime)
                 return current;
 
             var parent = Path.GetDirectoryName(current);
@@ -534,7 +849,19 @@ internal static class RplinkHelper
             current = parent;
         }
 
-        return Path.GetPathRoot(Path.GetFullPath(rplinkPath));
+        return null;
+    }
+
+    private static string? ResolveAtPrefixRoot(string rplinkPath, string? knownLibraryRoot)
+    {
+        if (!string.IsNullOrWhiteSpace(knownLibraryRoot)
+            && WebPathHelpers.IsUnderRoot(rplinkPath, knownLibraryRoot))
+        {
+            return FindMasterLibraryRoot(knownLibraryRoot)
+                ?? ResolveAtPrefixRoot(rplinkPath);
+        }
+
+        return ResolveAtPrefixRoot(rplinkPath);
     }
 
     private static string BuildErrorDetails(Exception ex) =>

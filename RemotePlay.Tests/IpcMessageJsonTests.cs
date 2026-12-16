@@ -32,7 +32,7 @@ public sealed class IpcMessageJsonTests
     }
 
     [Fact]
-    public void Serialize_StatusResponse_PreservesPlaybackState()
+    public void Serialize_StatusResponse_PreservesPlaybackStateAndTrackOptions()
     {
         IpcMessage response = new StatusResponse
         {
@@ -40,7 +40,9 @@ public sealed class IpcMessageJsonTests
             IsPlaying = true,
             IsLiveTv = true,
             CurrentFilePath = @"C:\Videos\movie.mkv",
-            DurationSeconds = 120
+            DurationSeconds = 120,
+            AudioTracks = [new PlayerTrackOption(1, "English")],
+            SubtitleTracks = [new PlayerTrackOption(-1, "Off"), new PlayerTrackOption(3, "English")]
         };
 
         var json = IpcMessageJson.Serialize(response, Options);
@@ -51,6 +53,10 @@ public sealed class IpcMessageJsonTests
         Assert.True(deserialized.IsLiveTv);
         Assert.Equal(@"C:\Videos\movie.mkv", deserialized.CurrentFilePath);
         Assert.Equal(120, deserialized.DurationSeconds);
+        Assert.Equal(new PlayerTrackOption(1, "English"), Assert.Single(deserialized.AudioTracks));
+        Assert.Equal(
+            new[] { new PlayerTrackOption(-1, "Off"), new PlayerTrackOption(3, "English") },
+            deserialized.SubtitleTracks);
     }
 
     [Fact]
@@ -122,5 +128,21 @@ public sealed class IpcMessageJsonTests
         Assert.Equal(@"C:\Videos\current.mkv", deserialized.FilePath);
         Assert.Equal("Previous title", deserialized.PreviousTitle);
         Assert.Equal("Next title", deserialized.NextTitle);
+    }
+
+    [Fact]
+    public void Serialize_SetSubtitleTrackCommand_PreservesTrackId()
+    {
+        IpcMessage command = new SetSubtitleTrackCommand
+        {
+            MessageType = nameof(SetSubtitleTrackCommand),
+            TrackId = 3
+        };
+
+        var json = IpcMessageJson.Serialize(command, Options);
+        var deserialized = JsonSerializer.Deserialize<SetSubtitleTrackCommand>(json, Options);
+
+        Assert.NotNull(deserialized);
+        Assert.Equal(3, deserialized.TrackId);
     }
 }

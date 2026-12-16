@@ -6,6 +6,42 @@ namespace RemotePlay;
 
 internal sealed partial class WebServer
 {
+    private sealed record BrowseCatalogBuildState(
+        bool IsRunning = false,
+        int FoldersScanned = 0,
+        int EntriesIndexed = 0,
+        string CurrentPath = "",
+        int CurrentFolderEntriesRead = 0,
+        string CurrentItem = "",
+        DateTimeOffset? CurrentPathStartedUtc = null,
+        DateTimeOffset? LastProgressUtc = null,
+        DateTimeOffset? StartedUtc = null,
+        DateTimeOffset? CompletedUtc = null,
+        string LastError = "");
+
+    private readonly RplinkHelper.TargetLookupCache _libraryTargetLookupCache = new();
+    private static readonly string[] LookupMasterFolderNames =
+        ["@Master.Series", "@Master.Anime", "@Master.Movies"];
+
+    private void InvalidateTargetLookupCacheIfMasterPath(string path)
+    {
+        var fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        foreach (var root in _config.AllResolvedMoviesPaths)
+        {
+            foreach (var masterFolderName in LookupMasterFolderNames)
+            {
+                var masterPath = Path.GetFullPath(Path.Combine(root, masterFolderName))
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(fullPath, masterPath, StringComparison.OrdinalIgnoreCase) ||
+                    fullPath.StartsWith(masterPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    _libraryTargetLookupCache.Clear();
+                    return;
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Returns the number of indexed link entries whose resolved target is inside
     /// (or equal to) <paramref name="folderPath"/>. Uses the in-memory index — O(n) with no disk I/O.
@@ -116,6 +152,8 @@ internal sealed partial class WebServer
     /// <see cref="LibraryFile.LinkSourcePath"/> starts with <paramref name="prefix"/> (folder delete/move).</summary>
     public void IndexRemoveUnderPath(string prefix)
     {
+        InvalidateTargetLookupCacheIfMasterPath(prefix);
+        ScheduleBrowseCatalogRefresh(prefix);
         var normalPrefix = Path.GetFullPath(prefix).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                            + Path.DirectorySeparatorChar;
         // Also match an exact path (single file / link)
@@ -142,6 +180,8 @@ internal sealed partial class WebServer
     /// <summary>Adds or replaces the index entry for a single video file or .rplink file.</summary>
     public void IndexAddOrUpdateFile(string filePath)
     {
+        InvalidateTargetLookupCacheIfMasterPath(filePath);
+        ScheduleBrowseCatalogRefresh(filePath);
         var root = _config.ResolvedMoviesPath;
         LibraryFile? entry = RplinkHelper.IsRplinkFile(filePath)
             ? LibraryIndexHelpers.BuildLibraryFileForLink(root, filePath)
@@ -170,6 +210,10 @@ internal sealed partial class WebServer
     /// by replacing that prefix with <paramref name="newPrefix"/> (folder rename).</summary>
     public void IndexRenamePrefix(string oldPrefix, string newPrefix)
     {
+        InvalidateTargetLookupCacheIfMasterPath(oldPrefix);
+        InvalidateTargetLookupCacheIfMasterPath(newPrefix);
+        ScheduleBrowseCatalogRefresh(oldPrefix);
+        ScheduleBrowseCatalogRefresh(newPrefix);
         var normOld = Path.GetFullPath(oldPrefix).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                       + Path.DirectorySeparatorChar;
         var normNew = Path.GetFullPath(newPrefix).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
@@ -203,6 +247,10 @@ internal sealed partial class WebServer
     /// <summary>Renames a single file entry in the index (file rename, not folder).</summary>
     public void IndexRenameFile(string oldPath, string newPath)
     {
+        InvalidateTargetLookupCacheIfMasterPath(oldPath);
+        InvalidateTargetLookupCacheIfMasterPath(newPath);
+        ScheduleBrowseCatalogRefresh(oldPath);
+        ScheduleBrowseCatalogRefresh(newPath);
         lock (_libraryIndexGate)
         {
             _libraryIndex = _libraryIndex.Select(f =>
