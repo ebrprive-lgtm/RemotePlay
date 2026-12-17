@@ -2168,7 +2168,7 @@ function resetZoomDefault() {
   haptic(8);
   commitZoom(1);
 }
-const DEFAULT_PROFILE = { volume: 1, boost: 0, brightness: 0.5, sharpness: 0, saturation: 1, zoom: 1, speed: 1 };
+const DEFAULT_PROFILE = { volume: 1, boost: 0, eqPreset: -1, brightness: 0.5, sharpness: 0, saturation: 1, zoom: 1, speed: 1 };
 let _profileHoldTimer = null;
 let _profileHoldFired = false;
 function _getProfiles() {
@@ -2184,10 +2184,6 @@ function _saveProfiles(p) {
     localStorage.setItem('remotePlayProfiles', JSON.stringify(p));
   } catch {}
 }
-function _getProfile(n) {
-  const p = _getProfiles();
-  return Object.assign({}, DEFAULT_PROFILE, p[n] || {});
-}
 function _currentSettings() {
   const cs = document.getElementById('video-combined-vol');
   const combined = cs ? parseFloat(cs.value) : 1;
@@ -2196,6 +2192,7 @@ function _currentSettings() {
   return {
     volume,
     boost,
+    eqPreset: Number.isInteger(_lastEqPreset) ? _lastEqPreset : -1,
     brightness: parseFloat(document.getElementById('brightness').value) || 0.5,
     sharpness: parseFloat(document.getElementById('sharpness').value) || 0,
     saturation: parseFloat(document.getElementById('saturation').value) || 1,
@@ -2241,7 +2238,8 @@ function saveProfile(n) {
   setStatus('Profile ' + n + ' saved.');
 }
 async function applyProfile(n) {
-  const profile = _getProfile(n);
+  const storedProfile = _getProfiles()[n] || {};
+  const profile = Object.assign({}, DEFAULT_PROFILE, storedProfile);
   haptic([18, 30, 18]);
   document
     .querySelectorAll('.profile-btn')
@@ -2261,6 +2259,7 @@ async function applyProfile(n) {
   const cs = document.getElementById('video-combined-vol');
   if (cs) { cs.value = combined.toFixed(2); await setVideoCombinedSlider(combined); }
   else { await setAudioBoost(profile.boost); }
+  if (typeof storedProfile.eqPreset === 'number') await setEqPreset(profile.eqPreset);
   await setBrightness(profile.brightness);
   await setSharpness(profile.sharpness);
   await setSaturation(profile.saturation);
@@ -3760,7 +3759,7 @@ function onDomainSearch(domain) {
       pendingSearchAbort.abort();
       pendingSearchAbort = null;
     }
-    browse(null);
+    browse(currentDir);
     return;
   }
 

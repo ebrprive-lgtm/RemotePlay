@@ -41,4 +41,4 @@ jobs:
         run: dotnet test .\RemotePlay.Tests\RemotePlay.Tests.csproj --configuration Release --no-build --no-restore --logger "console;verbosity=minimal"
 
       - name: Run browser regression tests
-        run: deno test --allow-read=WebAssets/app-live-tv.js .\RemotePlay.Tests\WebAssets\app-live-tv.browser.test.mjs
+        run: deno test --allow-read=WebAssets/app-live-tv.js --allow-read=WebAssets/app-podcasts.js .\RemotePlay.Tests\WebAssets\app-live-tv.browser.test.mjs .\RemotePlay.Tests\WebAssets\app-podcasts.browser.test.mjs

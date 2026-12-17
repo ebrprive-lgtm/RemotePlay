@@ -18,6 +18,33 @@ internal sealed partial class WebServer
     private void HandleSearch(HttpListenerContext ctx)
     {
         var query = (ctx.Request.QueryString["q"] ?? string.Empty).Trim();
+        string? searchDirectoryPrefix = null;
+        var directoryParam = ctx.Request.QueryString["dir"];
+        if (!string.IsNullOrWhiteSpace(directoryParam))
+        {
+            bool isUnderLibraryRoot;
+            try
+            {
+                var searchDirectory = WebPathHelpers.DecodePath(directoryParam);
+                isUnderLibraryRoot = WebPathHelpers.IsUnderRoot(searchDirectory, _config.ResolvedMoviesPath);
+                searchDirectoryPrefix = Path.GetFullPath(searchDirectory);
+                if (!Path.EndsInDirectorySeparator(searchDirectoryPrefix))
+                    searchDirectoryPrefix += Path.DirectorySeparatorChar;
+            }
+            catch (Exception ex) when (
+                ex is FormatException or ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                TrySendResponse(ctx, 400, "text/plain", "Invalid search directory");
+                return;
+            }
+
+            if (!isUnderLibraryRoot)
+            {
+                TrySendResponse(ctx, 403, "text/plain", "Forbidden");
+                return;
+            }
+        }
+
         if (_lastIndexRefreshUtc is null)
             StartLibraryIndexRefresh(force: false);
 
@@ -32,9 +59,19 @@ internal sealed partial class WebServer
             ? ReadPositiveInt(ctx.Request.QueryString["limit"], _config.EffectiveLibraryPageSize, 1000)
             : int.MaxValue;
 
+        var searchRootPrefix = searchDirectoryPrefix;
+        var searchFiles = searchRootPrefix is null
+            ? _libraryIndex
+            : _libraryIndex
+                .Where(f => f.FilePath.StartsWith(searchRootPrefix, StringComparison.OrdinalIgnoreCase)
+                    || (!f.IsFolderLink
+                        && f.LinkSourcePath is not null
+                        && f.LinkSourcePath.StartsWith(searchRootPrefix, StringComparison.OrdinalIgnoreCase)))
+                .ToArray();
+
         var matchingFiles = terms.Length == 0
             ? []
-            : _libraryIndex
+            : searchFiles
                 .Where(f => terms.All(t => f.SearchText.Contains(t, StringComparison.OrdinalIgnoreCase)))
                 .OrderBy(f => f.Name)
                 .ToArray();
@@ -42,20 +79,21 @@ internal sealed partial class WebServer
         var files = matchingFiles
             .Skip(offset)
             .Take(limit)
-            .Select(f => BuildCardFile(f.Name, f.FilePath, resumeMap, f.FolderName, IsFavorite(f.FilePath), f.IsLink, f.LinkSourcePath, watchedSet))
+            .Select(f => BuildCardFile(f.Name, f.FilePath, resumeMap, f.FolderName, IsFavorite(f.FilePath), f.IsLink, f.LinkSourcePath, watchedSet, knownSizeBytes: f.SizeBytes))
             .ToArray<object>();
 
         // Find unique folders that match the search terms
         var folders = terms.Length == 0
             ? Array.Empty<object>()
-            : _libraryIndex
+            : searchFiles
                 .Where(f => terms.All(t => f.FolderName.Contains(t, StringComparison.OrdinalIgnoreCase)))
                 .GroupBy(f => f.FolderName, StringComparer.OrdinalIgnoreCase)
                 .OrderBy(g => g.Key, naturalComparer)
                 .Select(g => new
                 {
                     name = g.Key,
-                    folder = g.Key
+                    folder = g.Key,
+                    dir = WebPathHelpers.EncodePath(Path.GetDirectoryName(g.First().FilePath) ?? string.Empty)
                 })
                 .ToArray<object>();
 

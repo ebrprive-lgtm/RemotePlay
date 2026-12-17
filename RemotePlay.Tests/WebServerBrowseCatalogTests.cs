@@ -8,6 +8,97 @@ namespace RemotePlay.Tests;
 public sealed class WebServerBrowseCatalogTests
 {
     [Fact]
+    public async Task Build_ResolvesSeriesLinksFromConfiguredLibraryRoot()
+    {
+        var temporaryDirectory = Path.Combine(Path.GetTempPath(), "RemotePlayBrowseCatalogRootTests", Guid.NewGuid().ToString("N"));
+        var moviesRoot = Path.Combine(temporaryDirectory, "movies");
+        var genresMovies = Path.Combine(moviesRoot, "Genres", "Action", "Movies");
+        var expectedSeries = Path.Combine(moviesRoot, "@Master.Series", "2010s", "2014 - Gotham");
+        var decoySeries = Path.Combine(moviesRoot, "Genres", "@Master.Series", "2010s", "2014 - Gotham");
+        var catalogPath = Path.Combine(temporaryDirectory, "browse-catalog.sqlite3");
+        Directory.CreateDirectory(genresMovies);
+        Directory.CreateDirectory(expectedSeries);
+        Directory.CreateDirectory(decoySeries);
+        File.WriteAllBytes(Path.Combine(expectedSeries, "Episode.mkv"), [0x52, 0x50, 0x01]);
+        File.WriteAllBytes(Path.Combine(decoySeries, "Wrong Episode.mkv"), [0x52, 0x50, 0x02]);
+        File.WriteAllText(Path.Combine(genresMovies, "2014 - Gotham.rplink"), "@Series");
+
+        HttpClient? client = null;
+        WebServer? server = null;
+        try
+        {
+            var started = WebServerTestServer.Start(port => new WebServer(
+                new AppConfig
+                {
+                    Port = port,
+                    AdditionalMoviesPaths = [moviesRoot],
+                    LibraryRescanDelayMinutes = 0,
+                    MaxRequestsPerIpPerWindow = 0,
+                },
+                WebServerApiTests.BuildStubCallbacks(),
+                podcastTopPoolCacheFilePath: Path.Combine(temporaryDirectory, "podcast-top-pool.json"),
+                libraryIndexCacheFilePath: Path.Combine(temporaryDirectory, "library-index.json"),
+                browseCatalogFilePath: catalogPath));
+            server = started.Server;
+            client = new HttpClient { BaseAddress = new Uri($"http://localhost:{started.Port}") };
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var startResponse = await client.PostAsync("/api/browse-catalog/build", content: null, timeout.Token);
+            Assert.Equal(HttpStatusCode.OK, startResponse.StatusCode);
+
+            JsonDocument? status = null;
+            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                status?.Dispose();
+                using var statusResponse = await client.GetAsync("/api/browse-catalog/status", timeout.Token);
+                Assert.Equal(HttpStatusCode.OK, statusResponse.StatusCode);
+                status = JsonDocument.Parse(await statusResponse.Content.ReadAsStringAsync(timeout.Token));
+                if (!status.RootElement.GetProperty("isRunning").GetBoolean())
+                    break;
+
+                await Task.Delay(20, timeout.Token);
+            }
+
+            Assert.NotNull(status);
+            using (status)
+            {
+                Assert.False(status.RootElement.GetProperty("isRunning").GetBoolean());
+                Assert.Equal(string.Empty, status.RootElement.GetProperty("lastError").GetString());
+            }
+
+            var browsePath = "/api/browse?dir=" + Uri.EscapeDataString(WebPathHelpers.EncodePath(genresMovies));
+            using var browseResponse = await client.GetAsync(browsePath, timeout.Token);
+            Assert.Equal(HttpStatusCode.OK, browseResponse.StatusCode);
+            using var browseJson = JsonDocument.Parse(await browseResponse.Content.ReadAsStringAsync(timeout.Token));
+            var seriesFolder = browseJson.RootElement.GetProperty("folders")
+                .EnumerateArray()
+                .Single(folder => folder.GetProperty("name").GetString() == "2014 - Gotham");
+            Assert.Equal(expectedSeries, WebPathHelpers.DecodePath(seriesFolder.GetProperty("dir").GetString()!));
+        }
+        finally
+        {
+            client?.Dispose();
+            server?.Stop();
+            if (Directory.Exists(temporaryDirectory))
+            {
+                for (var attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        Directory.Delete(temporaryDirectory, recursive: true);
+                        break;
+                    }
+                    catch (IOException) when (attempt < 19 && Directory.Exists(temporaryDirectory))
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(100));
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task Browse_UsesLocalCatalogWhenCachedDirectoryIsUnavailable()
     {
         var temporaryDirectory = Path.Combine(Path.GetTempPath(), "RemotePlayBrowseCatalogApiTests", Guid.NewGuid().ToString("N"));

@@ -1425,6 +1425,7 @@
         .vr-progress{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.1)}
         .vr-progress-fill{height:100%;background:linear-gradient(90deg,var(--player-accent,#2d8cff),color-mix(in srgb,var(--player-accent,#2d8cff) 60%,#00d4aa))}
         .crumb-current{color:var(--folder-text,#ddd);font-weight:600}
+        .video-search-source{color:var(--path-link,#00d4aa)}
         #status{padding:.35rem .75rem;background:#0a0a0a;font-size:.74rem;color:#777;border-bottom:1px solid #1a1a1a}
         #browser{padding:.4rem .75rem .7rem;flex:1}
         .local-video-surface{display:flex;flex-direction:column;gap:.45rem;margin:0 0 .55rem;padding:.55rem;background:var(--player-card-bg-solid,var(--player-card-bg,#17172a));color:var(--player-text,#fff);border:1px solid var(--player-card-border,#2b2b45);border-radius:10px}

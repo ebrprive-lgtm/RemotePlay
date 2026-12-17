@@ -216,6 +216,42 @@ public class RplinkHelperTests : IDisposable
     }
 
     [Fact]
+    public void TryReadTarget_WithAtPrefixedMoviePath_SkipsNearbySeriesDecoyRoot()
+    {
+        var libraryRoot = Path.Combine(_tempDir, "AnchoredMovieDecoyLibrary");
+        var masterMovies = Path.Combine(libraryRoot, "@Master.Movies");
+        var decoySeries = Path.Combine(libraryRoot, "Genres", "@Master.Series");
+        var linkDirectory = Path.Combine(libraryRoot, "Genres", "Action", "Movies");
+        var movieName = "2000 - Some Movie (tt123456).mkv";
+        var targetFile = Path.Combine(masterMovies, "2000s", movieName);
+        Directory.CreateDirectory(Path.GetDirectoryName(targetFile)!);
+        Directory.CreateDirectory(decoySeries);
+        Directory.CreateDirectory(linkDirectory);
+        File.WriteAllText(targetFile, "movie");
+
+        var linkPath = Path.Combine(linkDirectory, "2000 - Some Movie.mkv.rplink");
+        File.WriteAllText(linkPath, @"@\@Master.Movies\2000s\2000 - Some Movie (tt123456).mkv");
+
+        Assert.Equal(targetFile, RplinkHelper.TryReadTarget(linkPath));
+    }
+
+    [Fact]
+    public void InspectTarget_NestedRplinkCycle_ReturnsUnreadableLink()
+    {
+        var linkDirectory = Path.Combine(_tempDir, "NestedRplinkCycle");
+        Directory.CreateDirectory(linkDirectory);
+        var firstLink = Path.Combine(linkDirectory, "first.rplink");
+        var secondLink = Path.Combine(linkDirectory, "second.rplink");
+        File.WriteAllText(firstLink, Path.GetFileName(secondLink));
+        File.WriteAllText(secondLink, Path.GetFileName(firstLink));
+
+        var inspection = RplinkHelper.InspectTarget(firstLink);
+
+        Assert.Equal(RplinkHelper.RplinkTargetStatus.UnreadableLink, inspection.Status);
+        Assert.Contains("cycle", inspection.Details, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void InspectTarget_WithLegacyFlatMoviePath_ResolvesToDecadeFolder()
     {
         var libraryRoot = Path.Combine(_tempDir, "LegacyFlatMovieLibrary");
@@ -714,10 +750,29 @@ public class RplinkHelperTests : IDisposable
         var linkPath = Path.Combine(_tempDir, "link3.rplink");
         File.WriteAllText(linkPath, missingPath);
 
-        var inspection = RplinkHelper.InspectTarget(linkPath);
+        var firstChanceFileNotFound = false;
+        EventHandler<FirstChanceExceptionEventArgs> handler = (_, args) =>
+        {
+            if (args.Exception is FileNotFoundException exception
+                && exception.Message.Contains(missingPath, StringComparison.OrdinalIgnoreCase))
+            {
+                firstChanceFileNotFound = true;
+            }
+        };
+        AppDomain.CurrentDomain.FirstChanceException += handler;
+        RplinkHelper.RplinkTargetInspection inspection;
+        try
+        {
+            inspection = RplinkHelper.InspectTarget(linkPath);
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= handler;
+        }
 
         Assert.Equal(RplinkHelper.RplinkTargetStatus.Missing, inspection.Status);
         Assert.Equal(missingPath, inspection.ResolvedTarget);
+        Assert.False(firstChanceFileNotFound);
     }
 
     [Fact]

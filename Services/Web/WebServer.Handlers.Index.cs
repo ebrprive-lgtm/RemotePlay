@@ -227,7 +227,7 @@ internal sealed partial class WebServer
                 foreach (var scope in existingScopes)
                 {
                     IndexBrowseCatalogTree(
-                        scope.Path,
+                        scope.LibraryRoot,
                         scope.Path,
                         rebuild,
                         visitedDirectories,
@@ -290,9 +290,9 @@ internal sealed partial class WebServer
             }
     }
 
-    private (string Path, bool Exists)[] ResolveBrowseCatalogScopes()
+    private (string Path, string LibraryRoot, bool Exists)[] ResolveBrowseCatalogScopes()
     {
-            var scopes = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var scopes = new Dictionary<string, (string LibraryRoot, bool Exists)>(StringComparer.OrdinalIgnoreCase);
             foreach (var configuredRoot in _config.AllResolvedMoviesPaths)
             {
                 var normalizedRoot = Path.GetFullPath(configuredRoot);
@@ -300,6 +300,10 @@ internal sealed partial class WebServer
                     continue;
 
                 var rootName = Path.GetFileName(Path.TrimEndingDirectorySeparator(normalizedRoot));
+                var libraryRoot = string.Equals(rootName, "Genres", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(rootName, "Actors", StringComparison.OrdinalIgnoreCase)
+                    ? Directory.GetParent(normalizedRoot)?.FullName ?? normalizedRoot
+                    : normalizedRoot;
                 var childNames = Directory.EnumerateDirectories(normalizedRoot)
                     .Select(Path.GetFileName)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -309,19 +313,19 @@ internal sealed partial class WebServer
                     var candidate = isRoot ? normalizedRoot : Path.Combine(normalizedRoot, folderName);
                     var exists = isRoot || childNames.Contains(folderName);
                     var fullPath = Path.GetFullPath(candidate);
-                    if (!scopes.TryGetValue(fullPath, out var previouslyExists) || exists)
-                        scopes[fullPath] = exists || previouslyExists;
+                    if (!scopes.TryGetValue(fullPath, out var previous) || exists)
+                        scopes[fullPath] = (libraryRoot, exists || previous.Exists);
                 }
             }
 
             return scopes
                 .OrderBy(scope => scope.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(scope => (scope.Key, scope.Value))
+                .Select(scope => (Path: scope.Key, scope.Value.LibraryRoot, scope.Value.Exists))
                 .ToArray();
     }
 
     private void IndexBrowseCatalogTree(
-        string scopeRoot,
+        string libraryRoot,
         string firstDirectory,
         BrowseCatalog.Rebuild rebuild,
         HashSet<string> visitedDirectories,
@@ -416,7 +420,7 @@ internal sealed partial class WebServer
                     if (!RplinkHelper.IsRplinkFile(file))
                         continue;
 
-                    var inspection = RplinkHelper.InspectTarget(file, _libraryTargetLookupCache, scopeRoot);
+                    var inspection = RplinkHelper.InspectTarget(file, _libraryTargetLookupCache, libraryRoot);
                     if (inspection.Status != RplinkHelper.RplinkTargetStatus.Resolved
                         || inspection.ResolvedTarget is not { } targetPath)
                         continue;
@@ -776,7 +780,8 @@ internal sealed partial class WebServer
                 sizeBytes,
                 lastWriteUtc,
                 IsLink: true,
-                LinkSourcePath: rplinkPath);
+                LinkSourcePath: rplinkPath,
+                IsFolderLink: true);
         }
     }
 

@@ -26,6 +26,33 @@
     catch { try { return atob(value); } catch { return value; } }
   }
 
+  async function copyTextToClipboard(text) {
+    let clipboardError = null;
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch (error) {
+        clipboardError = error;
+      }
+    }
+
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    let copied = false;
+    try {
+      textarea.select();
+      copied = document.execCommand('copy');
+    } finally {
+      textarea.remove();
+    }
+    if (!copied) throw clipboardError || new Error('The browser denied the clipboard copy request.');
+  }
+
   function setLabel(menuElement, action, text) {
     const button = menuElement.querySelector('[data-action="' + action + '"]');
     if (button) button.textContent = text;
@@ -222,7 +249,17 @@
         } else if (ctx.type === 'radio-country' || ctx.type === 'radio-tag') {
           raw = ctx.value || ctx.name || '';
         }
-        navigator.clipboard?.writeText(raw).catch(() => {});
+        if (!raw) {
+          if (typeof setStatus === 'function') setStatus('There is no path to copy.');
+          return;
+        }
+        try {
+          await copyTextToClipboard(raw);
+          if (typeof setStatus === 'function') setStatus('Path copied to clipboard.');
+        } catch (error) {
+          console.error('Could not copy path to clipboard.', error);
+          if (typeof setStatus === 'function') setStatus('Could not copy path to clipboard. Check browser clipboard permissions.');
+        }
       } else if (action === 'open-play') {
         if (ctx.type === 'music-dynamic' && typeof _openDynamicFolder === 'function') {
           await _openDynamicFolder(ctx.dynamicPath || ctx.dir, ctx.name);

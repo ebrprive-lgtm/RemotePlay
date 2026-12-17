@@ -212,6 +212,26 @@ public sealed class LinkSystemFeatureTests : IDisposable
         Assert.True(RplinkHelper.IsTargetFolder(linkPath));
     }
 
+    [Fact]
+    public void IsTargetFolder_WhenMissingSeriesFolderNameHasDots_ReturnsTrue()
+    {
+        var linkPath = Path.Combine(_tempDir, "series.rplink");
+        var target = Path.Combine(_tempDir, "@Master.Series", "The.Series.Name");
+        RplinkHelper.Create(linkPath, target);
+
+        Assert.True(RplinkHelper.IsTargetFolder(linkPath));
+    }
+
+    [Fact]
+    public void IsTargetFolder_WhenMissingAnimeFolderNameHasDots_ReturnsTrue()
+    {
+        var linkPath = Path.Combine(_tempDir, "anime-series.rplink");
+        var target = Path.Combine(_tempDir, "@Master.Anime", "The.Anime.Name");
+        RplinkHelper.Create(linkPath, target);
+
+        Assert.True(RplinkHelper.IsTargetFolder(linkPath));
+    }
+
     // ── #4 Breadcrumb decomposition helper ──────────────────────────────────
 
     [Fact]

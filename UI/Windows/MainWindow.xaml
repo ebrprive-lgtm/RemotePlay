@@ -679,7 +679,8 @@
                 <Grid Background="#111111">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="*" MinHeight="100"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
@@ -1142,9 +1143,16 @@
                     </Grid>
 
                     <!-- Broken-links scanner results panel (row 2, initially collapsed) -->
-                    <Border x:Name="BrokenLinksPanel" Grid.Row="2"
+                    <GridSplitter Grid.Row="2" Height="6"
+                                  HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                  ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"
+                                  Background="#2a2a3e" ShowsPreview="True" Cursor="SizeNS"
+                                  Visibility="{Binding Visibility, ElementName=BrokenLinksPanel}"
+                                  ToolTip="Drag to resize the broken-links panel"/>
+
+                    <Border x:Name="BrokenLinksPanel" Grid.Row="3"
                             Background="#0d0d1a" BorderBrush="#E94560" BorderThickness="0,1,0,0"
-                            Visibility="Collapsed" MaxHeight="220">
+                            Visibility="Collapsed" MinHeight="80">
                         <Grid Margin="10,8">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
@@ -1154,6 +1162,13 @@
                                 <TextBlock x:Name="BrokenLinksStatus"
                                            Foreground="#E94560" FontSize="12" FontWeight="Bold"
                                            VerticalAlignment="Center"/>
+                                <Button x:Name="BrokenLinksAutoFixButton" Content="AutoFix"
+                                        DockPanel.Dock="Right" Click="OnAutoFixBrokenLinks"
+                                        IsEnabled="False"
+                                        Background="#2a2a3e" Foreground="#f5c46b"
+                                        BorderThickness="0" Padding="10,3" Margin="0,0,6,0"
+                                        Cursor="Hand"
+                                        ToolTip="Safely repair unique adjacent-year or IMDb-tagged movie links"/>
                                 <Button Content="✖" DockPanel.Dock="Right"
                                         Click="OnHideBrokenLinksPanel"
                                         Background="Transparent" Foreground="#888"
@@ -1167,13 +1182,15 @@
                             </DockPanel>
                             <ListView x:Name="BrokenLinksList" Grid.Row="1"
                                       Background="Transparent" Foreground="#E94560"
-                                      BorderThickness="0" MaxHeight="160"
+                                      BorderThickness="0"
                                       PreviewMouseRightButtonDown="OnBrokenLinksPreviewMouseRightButtonDown"
                                       ContextMenuOpening="OnBrokenLinksContextMenuOpening">
                                 <ListView.ContextMenu>
                                     <ContextMenu>
-                                        <MenuItem Header="🎯  Retarget broken link…"
+                                        <MenuItem Header="🎯  Retarget Movie link"
                                                   Click="OnRetargetBrokenLinkFromScan"/>
+                                        <MenuItem Header="📺  Retarget as series folder…"
+                                                  Click="OnRetargetBrokenLinkAsSeriesFromScan"/>
                                         <Separator/>
                                         <MenuItem Header="🗑️  Delete broken link"
                                                   Click="OnDeleteBrokenLink"/>

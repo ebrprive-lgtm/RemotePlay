@@ -22,7 +22,6 @@ internal sealed partial class WebServer
     private static readonly string ThumbnailCacheDirectory = AppPaths.ThumbnailCacheDirectory;
     private static readonly string MusicIndexCacheFile   = AppPaths.MusicIndexCacheFile;
     private static readonly string M3uIndexCacheFile      = AppPaths.M3uIndexCacheFile;
-    private static readonly string LiveTvCatalogCacheFile = AppPaths.LiveTvCatalogCacheFile;
     private static readonly string FavoritesFile = AppPaths.FavoritesFile;
 
     private static readonly HashSet<string> VideoExtensions =
@@ -36,7 +35,6 @@ internal sealed partial class WebServer
         new() { PropertyNameCaseInsensitive = true };
     private static readonly JsonSerializerOptions IndentedOptions =
         new() { WriteIndented = true };
-    private static readonly System.Net.Http.HttpClient _liveTvCatalogHttpClient = CreateLiveTvCatalogHttpClient();
 
     private static readonly Lazy<string> _cachedHtmlPage =
         new(() => LoadWebAsset("index.html"));
@@ -49,6 +47,7 @@ internal sealed partial class WebServer
         "app-diagnostics.js",
         "app-playback.js",
         "app-context-menu.js",
+        "app-video-library.js",
         "app-library.js",
         "app-live-tv.js",
         "app-podcasts.js",
@@ -107,10 +106,6 @@ internal sealed partial class WebServer
     private readonly object _libraryIndexCacheSaveLock = new();
     private readonly object _musicIndexCacheSaveLock = new();
     private readonly object _m3uIndexCacheSaveLock   = new();
-    private readonly object _liveTvCatalogGate = new();
-    private readonly object _liveTvCatalogCacheSaveLock = new();
-    private readonly object _liveTvCatalogDiagGate = new();
-    private readonly object _liveTvCatalogRefreshGate = new();
     // Lazily populated by background probes so the browse path stays fast.
     private readonly ConcurrentDictionary<string, double> _videoDurationCache = new(StringComparer.OrdinalIgnoreCase);
     // Folder item/track count cache for music browse: keys are "vis:<path>", "top:<path>", "rec:<path>"
@@ -136,20 +131,9 @@ internal sealed partial class WebServer
     private bool _isIndexing;
     private bool _isMusicIndexing;
     private bool _isMusicEnriching;
-    private static readonly TimeSpan LiveTvCatalogCacheTtl = TimeSpan.FromDays(7);
-    private static readonly TimeSpan LiveTvCatalogRefreshTimeout = TimeSpan.FromSeconds(45);
     private readonly object _liveTvPlaybackRequestGate = new();
     private long _liveTvPlaybackRequestGeneration;
     private LiveTvPlaybackRequestCancellation? _liveTvPlaybackRequestCancellation;
-    private DateTimeOffset? _liveTvCatalogSavedAtUtc;
-    private LiveTvCatalogEntry[] _liveTvCatalog = [];
-    private DateTimeOffset? _liveTvCatalogLastAttemptUtc;
-    private DateTimeOffset? _liveTvCatalogLastSuccessUtc;
-    private int _liveTvCatalogLastChannelsStatusCode;
-    private int _liveTvCatalogLastStreamsStatusCode;
-    private long _liveTvCatalogLastFetchDurationMs;
-    private string _liveTvCatalogLastError = string.Empty;
-    private Task<(LiveTvCatalogEntry[] channels, DateTimeOffset savedAtUtc)>? _liveTvCatalogRefreshTask;
     // In-memory M3U index: keyed by absolute M3U file path. Rebuilt alongside _musicIndex.
     private Dictionary<string, M3uEntry> _m3uIndex = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, int> _m3uTrackYearHints = new(StringComparer.OrdinalIgnoreCase);
@@ -253,8 +237,8 @@ internal sealed partial class WebServer
         WebServerCallbacks callbacks,
         PresenceBroadcaster? broadcaster = null,
         PlaybackHistory? playbackHistory = null,
-        RemotePlay.Services.AppUpdater? appUpdater = null,
-        RemotePlay.Services.Discovery.DlnaDiscovery? dlna = null,
+        Services.AppUpdater? appUpdater = null,
+        DlnaDiscovery? dlna = null,
         PodcastFeedHttpClient? podcastFeedHttpClient = null,
         TimeProvider? podcastFeedCacheTimeProvider = null,
         System.Net.Http.HttpClient? podcastCatalogHttpClient = null,
@@ -293,7 +277,7 @@ internal sealed partial class WebServer
         _appUpdater = appUpdater;
         LoadFavorites();
         _libraryIndexTimer = new Timer(_ => RefreshLibraryIndexIfIdle(), null,
-            TimeSpan.FromHours(24), TimeSpan.FromHours(24));
+            TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
         _libraryWatcherDebounceTimer = new Timer(_ => RunDelayedLibraryRescan(), null,
             Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _browseCatalogWatcherTimer = new Timer(_ => StartBrowseCatalogBuild(queueIfRunning: true), null,
@@ -374,7 +358,7 @@ internal sealed partial class WebServer
     private string[] GetFavoritePaths()
     {
         lock (_favoritesGate)
-            return _favorites.ToArray();
+            return [.. _favorites];
     }
 
     private LibraryScanStatus GetLibraryScanStatus()
@@ -552,11 +536,12 @@ internal sealed partial class WebServer
             var staleSamples = new List<string>(sampleLimit);
             var unreadableSamples = new List<string>(sampleLimit);
             var inaccessibleSamples = new List<string>(sampleLimit);
+            var targetLookupCache = _libraryTargetLookupCache;
 
             foreach (var f in Directory.EnumerateFiles(root, "*" + RplinkHelper.Extension, SearchOption.AllDirectories))
             {
                 totalLinks++;
-                var inspection = RplinkHelper.InspectTarget(f);
+                var inspection = RplinkHelper.InspectTarget(f, targetLookupCache, root);
 
                 switch (inspection.Status)
                 {
@@ -622,7 +607,19 @@ internal sealed partial class WebServer
             if (cache is null || !string.Equals(NormalizePath(cache.RootPath), NormalizePath(_config.ResolvedMoviesPath), StringComparison.OrdinalIgnoreCase))
                 return;
 
-            _libraryIndex = cache.Files;
+            var folderLinkSources = cache.Files
+                .Where(file => file.LinkSourcePath is not null)
+                .GroupBy(file => file.LinkSourcePath!, StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Skip(1).Any())
+                .Select(group => group.Key)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            _libraryIndex = cache.Files
+                .Select(file => !file.IsFolderLink
+                        && file.LinkSourcePath is not null
+                        && folderLinkSources.Contains(file.LinkSourcePath)
+                    ? file with { IsFolderLink = true }
+                    : file)
+                .ToArray();
             _lastIndexRefreshUtc = cache.CreatedUtc;
             _scannedFiles = _libraryIndex.Length;
             Logger.Info($"Loaded persistent library index: {_libraryIndex.Length} videos");
@@ -715,199 +712,199 @@ internal sealed partial class WebServer
                 File.Replace(tmp, MusicIndexCacheFile, destinationBackupFileName: null);
             else
                 File.Move(tmp, MusicIndexCacheFile);
-                Logger.Info($"Saved music index cache: {snapshot.Length} tracks");
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error("Failed to save music index cache", ex);
-                }
-                finally
-                {
-                    Monitor.Exit(_musicIndexCacheSaveLock);
-                }
-            }
+            Logger.Info($"Saved music index cache: {snapshot.Length} tracks");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Failed to save music index cache", ex);
+        }
+        finally
+        {
+            Monitor.Exit(_musicIndexCacheSaveLock);
+        }
+    }
 
-            private static int? ParseYearHintFromM3uPath(string m3uPath)
+    private static int? ParseYearHintFromM3uPath(string m3uPath)
+    {
+        var stem = Path.GetFileNameWithoutExtension(m3uPath);
+        if (string.IsNullOrWhiteSpace(stem))
+            return null;
+
+        var match = Regex.Match(stem, @"(?<!\d)(19\d{2}|20\d{2}|2100)(?!\d)");
+        return match.Success ? int.Parse(match.Value, CultureInfo.InvariantCulture) : null;
+    }
+
+    private static Dictionary<string, int> BuildM3uTrackYearHints(Dictionary<string, M3uEntry> m3uIndex)
+    {
+        var hints = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in m3uIndex)
+        {
+            var yearHint = ParseYearHintFromM3uPath(kv.Key);
+            if (!yearHint.HasValue)
+                continue;
+
+            foreach (var trackPath in kv.Value.TrackPaths)
             {
-                var stem = Path.GetFileNameWithoutExtension(m3uPath);
-                if (string.IsNullOrWhiteSpace(stem))
-                    return null;
-
-                var match = Regex.Match(stem, @"(?<!\d)(19\d{2}|20\d{2}|2100)(?!\d)");
-                return match.Success ? int.Parse(match.Value, CultureInfo.InvariantCulture) : null;
+                if (!hints.ContainsKey(trackPath))
+                    hints[trackPath] = yearHint.Value;
             }
+        }
 
-            private static Dictionary<string, int> BuildM3uTrackYearHints(Dictionary<string, M3uEntry> m3uIndex)
+        return hints;
+    }
+
+    private static bool IsGenericAlbumHintName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return true;
+
+        var normalized = value.Trim();
+        return normalized.Equals("all", StringComparison.OrdinalIgnoreCase)
+               || normalized.Equals("all songs", StringComparison.OrdinalIgnoreCase)
+               || normalized.Equals("albums", StringComparison.OrdinalIgnoreCase)
+               || normalized.Equals("singles", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int GetAlbumHintPriority(string m3uPath)
+    {
+        var dir = Path.GetDirectoryName(m3uPath) ?? string.Empty;
+        var parts = dir.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Any(p => p.Equals("albums", StringComparison.OrdinalIgnoreCase)))
+            return 2;
+        if (parts.Any(p => p.Equals("singles", StringComparison.OrdinalIgnoreCase)))
+            return 1;
+        return 0;
+    }
+
+    private static string? ResolveAlbumHintFromM3u(string m3uPath, string? albumHint)
+    {
+        var resolved = albumHint?.Trim();
+        if (!IsGenericAlbumHintName(resolved))
+            return resolved;
+
+        var parentDir = Path.GetDirectoryName(m3uPath);
+        var parentName = Path.GetFileName(parentDir);
+        if (!IsGenericAlbumHintName(parentName))
+            return parentName;
+
+        var grandParentDir = Path.GetDirectoryName(parentDir ?? string.Empty);
+        var grandParentName = Path.GetFileName(grandParentDir);
+        if (!IsGenericAlbumHintName(grandParentName))
+            return grandParentName;
+
+        return null;
+    }
+
+    private static Dictionary<string, string> BuildM3uTrackAlbumHints(Dictionary<string, M3uEntry> m3uIndex)
+    {
+        var albumHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var priorities = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var kv in m3uIndex)
+        {
+            var albumHint = ResolveAlbumHintFromM3u(kv.Key, kv.Value.AlbumHint);
+            if (string.IsNullOrWhiteSpace(albumHint))
+                continue;
+
+            var priority = GetAlbumHintPriority(kv.Key);
+            foreach (var trackPath in kv.Value.TrackPaths)
             {
-                var hints = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                foreach (var kv in m3uIndex)
+                if (!albumHints.TryGetValue(trackPath, out _))
                 {
-                    var yearHint = ParseYearHintFromM3uPath(kv.Key);
-                    if (!yearHint.HasValue)
-                        continue;
-
-                    foreach (var trackPath in kv.Value.TrackPaths)
-                    {
-                        if (!hints.ContainsKey(trackPath))
-                            hints[trackPath] = yearHint.Value;
-                    }
+                    albumHints[trackPath] = albumHint;
+                    priorities[trackPath] = priority;
+                    continue;
                 }
 
-                return hints;
+                if (priority > priorities[trackPath])
+                {
+                    albumHints[trackPath] = albumHint;
+                    priorities[trackPath] = priority;
+                }
             }
+        }
 
-            private static bool IsGenericAlbumHintName(string? value)
+        return albumHints;
+    }
+
+    private bool LoadM3uIndexCache()
+    {
+        try
+        {
+            if (!File.Exists(M3uIndexCacheFile))
+                return false;
+
+            var json = File.ReadAllText(M3uIndexCacheFile);
+            var cache = JsonSerializer.Deserialize<M3uIndexCache>(json, CaseInsensitiveOptions);
+            if (cache is null) return false;
+
+            // Use a simple trimmed comparison — Path.GetFullPath() misbehaves on UNC paths
+            // (e.g. \\server\share) and would cause a valid cache to be silently discarded.
+            var cachedRoot  = cache.RootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var configRoot  = _config.ResolvedMusicPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(cachedRoot, configRoot, StringComparison.OrdinalIgnoreCase))
             {
-                if (string.IsNullOrWhiteSpace(value))
-                    return true;
-
-                var normalized = value.Trim();
-                return normalized.Equals("all", StringComparison.OrdinalIgnoreCase)
-                    || normalized.Equals("all songs", StringComparison.OrdinalIgnoreCase)
-                    || normalized.Equals("albums", StringComparison.OrdinalIgnoreCase)
-                    || normalized.Equals("singles", StringComparison.OrdinalIgnoreCase);
+                Logger.Info($"M3U index cache root '{cachedRoot}' does not match current root '{configRoot}' — discarding cache.");
+                return false;
             }
 
-            private static int GetAlbumHintPriority(string m3uPath)
+            var dict = new Dictionary<string, M3uEntry>(cache.Entries.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (var e in cache.Entries)
+                dict[e.M3uPath] = e;
+
+            var yearHints = BuildM3uTrackYearHints(dict);
+            var albumHints = BuildM3uTrackAlbumHints(dict);
+            lock (_musicIndexGate)
             {
-                var dir = Path.GetDirectoryName(m3uPath) ?? string.Empty;
-                var parts = dir.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Any(p => p.Equals("albums", StringComparison.OrdinalIgnoreCase)))
-                    return 2;
-                if (parts.Any(p => p.Equals("singles", StringComparison.OrdinalIgnoreCase)))
-                    return 1;
-                return 0;
+                _m3uIndex = dict;
+                _m3uTrackYearHints = yearHints;
+                _m3uTrackAlbumHints = albumHints;
             }
 
-            private static string? ResolveAlbumHintFromM3u(string m3uPath, string? albumHint)
+            Logger.Info($"Loaded persistent M3U index: {dict.Count} playlist(s), {yearHints.Count} track-year hint(s), {albumHints.Count} track-album hint(s)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Failed to load M3U index cache", ex);
+            return false;
+        }
+    }
+
+    private void SaveM3uIndexCache()
+    {
+        if (!Monitor.TryEnter(_m3uIndexCacheSaveLock))
+            return;
+        try
+        {
+            Dictionary<string, M3uEntry> snapshot;
+            lock (_musicIndexGate)
+                snapshot = _m3uIndex;
+
+            var cache = new M3uIndexCache
             {
-                var resolved = albumHint?.Trim();
-                if (!IsGenericAlbumHintName(resolved))
-                    return resolved;
-
-                var parentDir = Path.GetDirectoryName(m3uPath);
-                var parentName = Path.GetFileName(parentDir);
-                if (!IsGenericAlbumHintName(parentName))
-                    return parentName;
-
-                var grandParentDir = Path.GetDirectoryName(parentDir ?? string.Empty);
-                var grandParentName = Path.GetFileName(grandParentDir);
-                if (!IsGenericAlbumHintName(grandParentName))
-                    return grandParentName;
-
-                return null;
-            }
-
-            private static Dictionary<string, string> BuildM3uTrackAlbumHints(Dictionary<string, M3uEntry> m3uIndex)
-            {
-                var albumHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                var priorities = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (var kv in m3uIndex)
-                {
-                    var albumHint = ResolveAlbumHintFromM3u(kv.Key, kv.Value.AlbumHint);
-                    if (string.IsNullOrWhiteSpace(albumHint))
-                        continue;
-
-                    var priority = GetAlbumHintPriority(kv.Key);
-                    foreach (var trackPath in kv.Value.TrackPaths)
-                    {
-                        if (!albumHints.TryGetValue(trackPath, out _))
-                        {
-                            albumHints[trackPath] = albumHint;
-                            priorities[trackPath] = priority;
-                            continue;
-                        }
-
-                        if (priority > priorities[trackPath])
-                        {
-                            albumHints[trackPath] = albumHint;
-                            priorities[trackPath] = priority;
-                        }
-                    }
-                }
-
-                return albumHints;
-            }
-
-                    private bool LoadM3uIndexCache()
-                    {
-                try
-                {
-                    if (!File.Exists(M3uIndexCacheFile))
-                        return false;
-
-                    var json = File.ReadAllText(M3uIndexCacheFile);
-                    var cache = JsonSerializer.Deserialize<M3uIndexCache>(json, CaseInsensitiveOptions);
-                    if (cache is null) return false;
-
-                    // Use a simple trimmed comparison — Path.GetFullPath() misbehaves on UNC paths
-                    // (e.g. \\server\share) and would cause a valid cache to be silently discarded.
-                    var cachedRoot  = cache.RootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    var configRoot  = _config.ResolvedMusicPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    if (!string.Equals(cachedRoot, configRoot, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Logger.Info($"M3U index cache root '{cachedRoot}' does not match current root '{configRoot}' — discarding cache.");
-                        return false;
-                    }
-
-                    var dict = new Dictionary<string, M3uEntry>(cache.Entries.Length, StringComparer.OrdinalIgnoreCase);
-                    foreach (var e in cache.Entries)
-                        dict[e.M3uPath] = e;
-
-                    var yearHints = BuildM3uTrackYearHints(dict);
-                    var albumHints = BuildM3uTrackAlbumHints(dict);
-                    lock (_musicIndexGate)
-                    {
-                        _m3uIndex = dict;
-                        _m3uTrackYearHints = yearHints;
-                        _m3uTrackAlbumHints = albumHints;
-                    }
-
-                    Logger.Info($"Loaded persistent M3U index: {dict.Count} playlist(s), {yearHints.Count} track-year hint(s), {albumHints.Count} track-album hint(s)");
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error("Failed to load M3U index cache", ex);
-                    return false;
-                }
-            }
-
-            private void SaveM3uIndexCache()
-            {
-                if (!Monitor.TryEnter(_m3uIndexCacheSaveLock))
-                    return;
-                try
-                {
-                    Dictionary<string, M3uEntry> snapshot;
-                    lock (_musicIndexGate)
-                        snapshot = _m3uIndex;
-
-                    var cache = new M3uIndexCache
-                    {
-                        RootPath   = _config.ResolvedMusicPath,
-                        CreatedUtc = DateTimeOffset.UtcNow,
-                        Entries    = [.. snapshot.Values]
-                    };
-                    var json = JsonSerializer.Serialize(cache, IndentedOptions);
-                    var tmp = M3uIndexCacheFile + ".tmp";
-                    File.WriteAllText(tmp, json);
-                    if (File.Exists(M3uIndexCacheFile))
-                        File.Replace(tmp, M3uIndexCacheFile, destinationBackupFileName: null);
-                    else
-                        File.Move(tmp, M3uIndexCacheFile);
-                    Logger.Info($"Saved M3U index cache: {snapshot.Count} playlist(s)");
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error("Failed to save M3U index cache", ex);
-                }
-                finally
-                {
-                    Monitor.Exit(_m3uIndexCacheSaveLock);
-                }
-            }
+                RootPath   = _config.ResolvedMusicPath,
+                CreatedUtc = DateTimeOffset.UtcNow,
+                Entries    = [.. snapshot.Values]
+            };
+            var json = JsonSerializer.Serialize(cache, IndentedOptions);
+            var tmp = M3uIndexCacheFile + ".tmp";
+            File.WriteAllText(tmp, json);
+            if (File.Exists(M3uIndexCacheFile))
+                File.Replace(tmp, M3uIndexCacheFile, destinationBackupFileName: null);
+            else
+                File.Move(tmp, M3uIndexCacheFile);
+            Logger.Info($"Saved M3U index cache: {snapshot.Count} playlist(s)");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Failed to save M3U index cache", ex);
+        }
+        finally
+        {
+            Monitor.Exit(_m3uIndexCacheSaveLock);
+        }
+    }
 
     private void LoadFavorites()
     {
@@ -986,484 +983,6 @@ internal sealed partial class WebServer
     private static HashSet<string> BuildNameSet(IEnumerable<string>? values, IEnumerable<string> fallback) =>
         WebServerConfigHelpers.BuildNameSet(values, fallback);
 
-    private static System.Net.Http.HttpClient CreateLiveTvCatalogHttpClient()
-    {
-        var client = new System.Net.Http.HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(35)
-        };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("RemotePlay/LiveTV");
-        client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
-        return client;
-    }
-
-    private static string GetLiveTvCountryName(string countryCode)
-    {
-        if (string.IsNullOrWhiteSpace(countryCode))
-            return string.Empty;
-
-        try
-        {
-            return new RegionInfo(countryCode.ToUpperInvariant()).EnglishName;
-        }
-        catch
-        {
-            return countryCode.ToUpperInvariant();
-        }
-    }
-
-    private static Dictionary<string, string> BuildGuideLanguageMap(JsonElement guidesRoot)
-    {
-        var counts = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var g in guidesRoot.EnumerateArray())
-        {
-            if (!g.TryGetProperty("channel", out var chEl) || chEl.ValueKind != JsonValueKind.String)
-                continue;
-            var channelId = (chEl.GetString() ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(channelId))
-                continue;
-
-            if (!g.TryGetProperty("lang", out var langEl) || langEl.ValueKind != JsonValueKind.String)
-                continue;
-            var lang = (langEl.GetString() ?? string.Empty).Trim().ToLowerInvariant();
-            if (string.IsNullOrWhiteSpace(lang))
-                continue;
-
-            if (!counts.TryGetValue(channelId, out var map))
-            {
-                map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                counts[channelId] = map;
-            }
-
-            map[lang] = map.TryGetValue(lang, out var c) ? c + 1 : 1;
-        }
-
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var kv in counts)
-        {
-            var best = kv.Value.OrderByDescending(x => x.Value).ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(best.Key))
-                result[kv.Key] = best.Key;
-        }
-
-        return result;
-    }
-
-    private static int GetLiveTvStreamScore(string url, bool hasChannelRef)
-    {
-        var score = hasChannelRef ? 2 : 0;
-        var u = (url ?? string.Empty).ToLowerInvariant();
-        if (u.Contains(".m3u8", StringComparison.Ordinal))
-            score += 3;
-        if (u.Contains("master", StringComparison.Ordinal))
-            score += 2;
-        if (u.Contains("720", StringComparison.Ordinal) || u.Contains("1080", StringComparison.Ordinal))
-            score += 1;
-        return score;
-    }
-
-    private static string GetLiveTvCatalogDedupKey(string name, string countryCode, string sourceHost)
-    {
-        var normalizedName = (name ?? string.Empty).Trim();
-        var normalizedCountryCode = (countryCode ?? string.Empty).Trim().ToUpperInvariant();
-        if (normalizedCountryCode == "UK")
-            normalizedCountryCode = "GB";
-
-        var normalizedSourceHost = (sourceHost ?? string.Empty).Trim().ToLowerInvariant();
-        return $"{normalizedName}|{normalizedCountryCode}|{normalizedSourceHost}";
-    }
-
-    internal static LiveTvCatalogEntry[] BuildLiveTvCatalog(JsonElement channelsRoot, JsonElement streamsRoot, Dictionary<string, string>? guideLangByChannel)
-    {
-        var channelsById = new Dictionary<string, (string Name, string CountryCode, string Category, string Language)>(StringComparer.OrdinalIgnoreCase);
-        var excludedChannelIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var c in channelsRoot.EnumerateArray())
-        {
-            if (!c.TryGetProperty("id", out var idEl) || idEl.ValueKind != JsonValueKind.String)
-                continue;
-            var id = (idEl.GetString() ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(id))
-                continue;
-            if ((c.TryGetProperty("closed", out var closedEl) && closedEl.ValueKind == JsonValueKind.True)
-                || (c.TryGetProperty("is_nsfw", out var nsfwEl) && nsfwEl.ValueKind == JsonValueKind.True))
-            {
-                excludedChannelIds.Add(id);
-                continue;
-            }
-
-            var name = c.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String
-                ? (nameEl.GetString() ?? string.Empty).Trim()
-                : string.Empty;
-            if (string.IsNullOrWhiteSpace(name))
-                name = id;
-
-            var cc = c.TryGetProperty("country", out var ccEl) && ccEl.ValueKind == JsonValueKind.String
-                ? (ccEl.GetString() ?? string.Empty).Trim().ToUpperInvariant()
-                : string.Empty;
-            if (cc == "UK")
-                cc = "GB";
-
-            string category = string.Empty;
-            if (c.TryGetProperty("categories", out var catsEl) && catsEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in catsEl.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.String)
-                        continue;
-
-                    var candidate = (item.GetString() ?? string.Empty).Trim();
-                    if (!string.IsNullOrWhiteSpace(candidate))
-                    {
-                        category = candidate;
-                        break;
-                    }
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(category)
-                && c.TryGetProperty("category", out var catEl)
-                && catEl.ValueKind == JsonValueKind.String)
-            {
-                category = (catEl.GetString() ?? string.Empty).Trim();
-            }
-            var language = string.Empty;
-            if (guideLangByChannel is not null && guideLangByChannel.TryGetValue(id, out var guideLang))
-                language = guideLang;
-
-            channelsById[id] = (name, cc, category, language);
-        }
-
-        var bestBySignature = new Dictionary<string, (LiveTvCatalogEntry Entry, int Score)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var s in streamsRoot.EnumerateArray())
-        {
-            if (!s.TryGetProperty("url", out var urlEl) || urlEl.ValueKind != JsonValueKind.String)
-                continue;
-            var url = (urlEl.GetString() ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(url))
-                continue;
-
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                continue;
-            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
-                continue;
-
-            var channelId = s.TryGetProperty("channel", out var chEl) && chEl.ValueKind == JsonValueKind.String
-                ? (chEl.GetString() ?? string.Empty).Trim()
-                : string.Empty;
-            if (excludedChannelIds.Contains(channelId))
-                continue;
-
-            string name;
-            string countryCode;
-            string category;
-            string language;
-            if (!string.IsNullOrWhiteSpace(channelId) && channelsById.TryGetValue(channelId, out var meta))
-            {
-                name = meta.Name;
-                countryCode = meta.CountryCode;
-                category = meta.Category;
-                language = meta.Language;
-            }
-            else
-            {
-                name = s.TryGetProperty("name", out var snEl) && snEl.ValueKind == JsonValueKind.String
-                    ? (snEl.GetString() ?? string.Empty).Trim()
-                    : string.Empty;
-                if (string.IsNullOrWhiteSpace(name))
-                    continue;
-                countryCode = string.Empty;
-                category = string.Empty;
-                language = string.Empty;
-            }
-
-            if (string.IsNullOrWhiteSpace(name))
-                continue;
-
-            var entry = new LiveTvCatalogEntry
-            {
-                Name = name,
-                CountryCode = countryCode,
-                CountryName = GetLiveTvCountryName(countryCode),
-                Category = category,
-                Language = language,
-                SourceHost = uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}",
-                Url = uri.ToString(),
-            };
-            var score = GetLiveTvStreamScore(entry.Url, !string.IsNullOrWhiteSpace(channelId));
-            var dedupeKey = GetLiveTvCatalogDedupKey(entry.Name, entry.CountryCode, entry.SourceHost);
-
-            if (!bestBySignature.TryGetValue(dedupeKey, out var current) || score > current.Score)
-                bestBySignature[dedupeKey] = (entry, score);
-        }
-
-        return bestBySignature.Values
-            .Select(v => v.Entry)
-            .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-    }
-
-    private void LoadLiveTvCatalogCache()
-    {
-        try
-        {
-            if (!File.Exists(LiveTvCatalogCacheFile))
-                return;
-
-            var json = File.ReadAllText(LiveTvCatalogCacheFile);
-            var cache = JsonSerializer.Deserialize<LiveTvCatalogCache>(json, CaseInsensitiveOptions);
-            if (cache is null)
-                return;
-
-            var channels = cache.Channels ?? [];
-            lock (_liveTvCatalogGate)
-            {
-                _liveTvCatalog = channels;
-                _liveTvCatalogSavedAtUtc = cache.SavedAtUtc;
-            }
-
-            Logger.Info($"Loaded Live TV catalog cache: {channels.Length} channels");
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Failed to load Live TV catalog cache", ex);
-        }
-    }
-
-    private void SaveLiveTvCatalogCache()
-    {
-        if (!Monitor.TryEnter(_liveTvCatalogCacheSaveLock))
-            return;
-
-        try
-        {
-            LiveTvCatalogEntry[] snapshot;
-            DateTimeOffset savedAt;
-            lock (_liveTvCatalogGate)
-            {
-                snapshot = _liveTvCatalog;
-                savedAt = _liveTvCatalogSavedAtUtc ?? DateTimeOffset.UtcNow;
-            }
-
-            var cache = new LiveTvCatalogCache
-            {
-                SavedAtUtc = savedAt,
-                Channels = snapshot,
-            };
-            var json = JsonSerializer.Serialize(cache, IndentedOptions);
-            WriteAllTextAtomic(LiveTvCatalogCacheFile, json);
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Failed to save Live TV catalog cache", ex);
-        }
-        finally
-        {
-            Monitor.Exit(_liveTvCatalogCacheSaveLock);
-        }
-    }
-
-    private bool TryGetLiveTvCatalogFromCache(out LiveTvCatalogEntry[] channels, out DateTimeOffset savedAtUtc)
-    {
-        lock (_liveTvCatalogGate)
-        {
-            channels = _liveTvCatalog;
-            savedAtUtc = _liveTvCatalogSavedAtUtc ?? DateTimeOffset.MinValue;
-            if (channels.Length == 0 || savedAtUtc == DateTimeOffset.MinValue)
-                return false;
-
-            // Older cache schema had empty category/language for nearly all channels.
-            // Force one refresh attempt so command-bar filters can populate properly.
-            var hasCategory = channels.Any(c => !string.IsNullOrWhiteSpace(c.Category));
-            var hasLanguage = channels.Any(c => !string.IsNullOrWhiteSpace(c.Language));
-            if (!hasCategory && !hasLanguage)
-                return false;
-
-            return DateTimeOffset.UtcNow - savedAtUtc < LiveTvCatalogCacheTtl;
-        }
-    }
-
-    private async Task<(LiveTvCatalogEntry[] channels, DateTimeOffset savedAtUtc)> FetchAndCacheLiveTvCatalogAsync(CancellationToken ct)
-    {
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var attemptUtc = DateTimeOffset.UtcNow;
-        var channelsStatusCode = 0;
-        var streamsStatusCode = 0;
-        var lastError = string.Empty;
-        try
-        {
-            using var channelsResp = await _liveTvCatalogHttpClient.GetAsync("https://iptv-org.github.io/api/channels.json", ct).ConfigureAwait(false);
-            channelsStatusCode = (int)channelsResp.StatusCode;
-            channelsResp.EnsureSuccessStatusCode();
-
-            using var streamsResp = await _liveTvCatalogHttpClient.GetAsync("https://iptv-org.github.io/api/streams.json", ct).ConfigureAwait(false);
-            streamsStatusCode = (int)streamsResp.StatusCode;
-            streamsResp.EnsureSuccessStatusCode();
-
-            JsonDocument? guidesDoc = null;
-            Dictionary<string, string>? guideLangByChannel = null;
-            try
-            {
-                try
-                {
-                    using var guidesResp = await _liveTvCatalogHttpClient.GetAsync("https://iptv-org.github.io/api/guides.json", ct).ConfigureAwait(false);
-                    if (guidesResp.IsSuccessStatusCode)
-                    {
-                        await using var guidesStream = await guidesResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                        guidesDoc = await JsonDocument.ParseAsync(guidesStream, cancellationToken: ct).ConfigureAwait(false);
-                        if (guidesDoc.RootElement.ValueKind == JsonValueKind.Array)
-                            guideLangByChannel = BuildGuideLanguageMap(guidesDoc.RootElement);
-                    }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warning("Live TV", $"Unable to load optional guide metadata: {ex.Message}");
-                }
-
-                await using var channelsStream = await channelsResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using var streamsStream = await streamsResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                using var channelsDoc = await JsonDocument.ParseAsync(channelsStream, cancellationToken: ct).ConfigureAwait(false);
-                using var streamsDoc = await JsonDocument.ParseAsync(streamsStream, cancellationToken: ct).ConfigureAwait(false);
-
-                if (channelsDoc.RootElement.ValueKind != JsonValueKind.Array || streamsDoc.RootElement.ValueKind != JsonValueKind.Array)
-                    throw new InvalidOperationException("Live TV source payload is not in expected array format.");
-
-                var merged = BuildLiveTvCatalog(channelsDoc.RootElement, streamsDoc.RootElement, guideLangByChannel);
-                var savedAt = DateTimeOffset.UtcNow;
-                lock (_liveTvCatalogGate)
-                {
-                    _liveTvCatalog = merged;
-                    _liveTvCatalogSavedAtUtc = savedAt;
-                }
-                SaveLiveTvCatalogCache();
-
-                lock (_liveTvCatalogDiagGate)
-                {
-                    _liveTvCatalogLastSuccessUtc = savedAt;
-                    _liveTvCatalogLastError = string.Empty;
-                }
-
-                return (merged, savedAt);
-            }
-            finally
-            {
-                guidesDoc?.Dispose();
-            }
-        }
-        catch (Exception ex)
-        {
-            lastError = ex.Message;
-            throw;
-        }
-        finally
-        {
-            sw.Stop();
-            lock (_liveTvCatalogDiagGate)
-            {
-                _liveTvCatalogLastAttemptUtc = attemptUtc;
-                _liveTvCatalogLastFetchDurationMs = sw.ElapsedMilliseconds;
-                _liveTvCatalogLastChannelsStatusCode = channelsStatusCode;
-                _liveTvCatalogLastStreamsStatusCode = streamsStatusCode;
-                if (!string.IsNullOrWhiteSpace(lastError))
-                    _liveTvCatalogLastError = lastError;
-            }
-        }
-    }
-
-    private object GetLiveTvCatalogDiagnosticsSnapshot()
-    {
-        DateTimeOffset? savedAtUtc;
-        var channelCount = 0;
-        lock (_liveTvCatalogGate)
-        {
-            savedAtUtc = _liveTvCatalogSavedAtUtc;
-            channelCount = _liveTvCatalog.Length;
-        }
-
-        lock (_liveTvCatalogDiagGate)
-        {
-            return new
-            {
-                lastAttemptUtc = _liveTvCatalogLastAttemptUtc,
-                lastSuccessUtc = _liveTvCatalogLastSuccessUtc,
-                lastSavedAtUtc = savedAtUtc,
-                channelCount,
-                channelsStatusCode = _liveTvCatalogLastChannelsStatusCode,
-                streamsStatusCode = _liveTvCatalogLastStreamsStatusCode,
-                fetchDurationMs = _liveTvCatalogLastFetchDurationMs,
-                lastError = _liveTvCatalogLastError,
-            };
-        }
-    }
-
-    private async Task<(LiveTvCatalogEntry[] channels, DateTimeOffset savedAtUtc)> GetLiveTvCatalogAsync(bool forceRefresh, CancellationToken ct)
-    {
-        if (!forceRefresh)
-        {
-            if (TryGetLiveTvCatalogFromCache(out var cached, out var savedAtUtc))
-                return (cached, savedAtUtc);
-
-            // First-request safety: if startup background load has not populated memory yet,
-            // load from disk synchronously before attempting remote refresh.
-            LoadLiveTvCatalogCache();
-            if (TryGetLiveTvCatalogFromCache(out cached, out savedAtUtc))
-                return (cached, savedAtUtc);
-        }
-
-        Task<(LiveTvCatalogEntry[] channels, DateTimeOffset savedAtUtc)> refreshTask;
-        lock (_liveTvCatalogRefreshGate)
-        {
-            if (_liveTvCatalogRefreshTask is null || _liveTvCatalogRefreshTask.IsCompleted)
-            {
-                _liveTvCatalogRefreshTask = FetchLiveTvCatalogSingleFlightAsync();
-            }
-
-            refreshTask = _liveTvCatalogRefreshTask;
-        }
-
-        try
-        {
-            var refreshed = await refreshTask.WaitAsync(ct).ConfigureAwait(false);
-            Logger.Info($"Live TV catalog refreshed: {refreshed.channels.Length} channels");
-            return refreshed;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Failed to refresh Live TV catalog", ex);
-
-            // If refresh fails, retry loading persisted disk cache in case memory cache
-            // was not yet hydrated during startup race conditions.
-            LoadLiveTvCatalogCache();
-
-            lock (_liveTvCatalogGate)
-            {
-                if (_liveTvCatalog.Length > 0)
-                    return (_liveTvCatalog, _liveTvCatalogSavedAtUtc ?? DateTimeOffset.UtcNow);
-            }
-
-            throw;
-        }
-    }
-
-    private async Task<(LiveTvCatalogEntry[] channels, DateTimeOffset savedAtUtc)> FetchLiveTvCatalogSingleFlightAsync()
-    {
-        using var refreshCts = CancellationTokenSource.CreateLinkedTokenSource(_listenerCts.Token);
-        refreshCts.CancelAfter(LiveTvCatalogRefreshTimeout);
-        return await FetchAndCacheLiveTvCatalogAsync(refreshCts.Token).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Returns <c>true</c> when <paramref name="clientIp"/> has exceeded the configured
-    /// request quota for the current sliding window. Always returns <c>false</c> when
-    /// <see cref="AppConfig.MaxRequestsPerIpPerWindow"/> is zero (rate limiting disabled).
-    /// </summary>
     private static bool IsLocalAddress(string clientIp)
     {
         if (string.Equals(clientIp, "localhost", StringComparison.OrdinalIgnoreCase))
@@ -1475,9 +994,9 @@ internal sealed partial class WebServer
             return true;
         var bytes = addr.MapToIPv4().GetAddressBytes();
         return bytes[0] == 10
-            || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
-            || (bytes[0] == 192 && bytes[1] == 168)
-            || (bytes[0] == 169 && bytes[1] == 254);
+               || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+               || (bytes[0] == 192 && bytes[1] == 168)
+               || (bytes[0] == 169 && bytes[1] == 254);
     }
 
     private static bool IsPrivateOrLoopbackHost(string host)
@@ -1504,9 +1023,9 @@ internal sealed partial class WebServer
         var mappedAddress = address.MapToIPv4();
         var bytes = mappedAddress.GetAddressBytes();
         return bytes[0] == 10
-            || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
-            || (bytes[0] == 192 && bytes[1] == 168)
-            || (bytes[0] == 169 && bytes[1] == 254);
+               || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+               || (bytes[0] == 192 && bytes[1] == 168)
+               || (bytes[0] == 169 && bytes[1] == 254);
     }
 
     internal bool IsRateLimited(string clientIp)
@@ -1557,13 +1076,9 @@ internal sealed partial class WebServer
             LoadMusicIndexCache();
             var hasM3uIndexCache = LoadM3uIndexCache();
             LoadLiveTvCatalogCache();
-            // If no cache exists yet (first run), do a full scan to populate the index.
-            // Otherwise, treat the loaded cache as authoritative until the user triggers /api/music/rescan.
-            // Either way, always run a lightweight M3U-only scan so _m3uIndex is populated
-            // immediately - without it, dynamic-folder include/exclude filtering returns no tracks.
-            int cached;
-            lock (_musicIndexGate) cached = _musicIndex.Length;
-            if (cached == 0)
+            bool hasMusicIndexCache;
+            lock (_musicIndexGate) hasMusicIndexCache = _lastMusicIndexRefreshUtc.HasValue;
+            if (!hasMusicIndexCache)
             {
                 Logger.Info("No music index cache found - starting initial scan.");
                 StartMusicIndexRefresh(); // full scan includes M3U pass
@@ -1595,8 +1110,17 @@ internal sealed partial class WebServer
         }
 
         _listener = new HttpListener();
-        _listener.Prefixes.Add($"{_activeScheme}://*:{_config.Port}/");
-        _listener.Start();
+        _listener.Prefixes.Add($"{_activeScheme}://+:{_config.Port}/");
+        try
+        {
+            _listener.Start();
+        }
+        catch (HttpListenerException ex) when (HttpListenerStartupDiagnostics.IsAccessDenied(ex))
+        {
+            throw new InvalidOperationException(
+                HttpListenerStartupDiagnostics.GetStartFailureMessage(_activeScheme, _config.Port, ex),
+                ex);
+        }
         Logger.Info("WebServer", $"Web server listening on {_activeScheme}://*:{_config.Port}");
         StartLibraryWatcher();
         _listenerCts = new CancellationTokenSource();

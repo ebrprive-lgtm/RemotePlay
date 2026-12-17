@@ -91,6 +91,15 @@ public sealed class WebServerLibraryScaleTests(ITestOutputHelper output)
                 await searchResponse.Content.ReadAsStringAsync(timeout.Token));
             Assert.Equal(1, searchJson.RootElement.GetProperty("totalFiles").GetInt32());
 
+            using var scopedSearchResponse = await client.GetAsync(
+                "/api/search?q=ScaleMovie&dir="
+                    + Uri.EscapeDataString(WebPathHelpers.EncodePath(targetDecade)),
+                timeout.Token);
+            Assert.Equal(HttpStatusCode.OK, scopedSearchResponse.StatusCode);
+            using var scopedSearchJson = JsonDocument.Parse(
+                await scopedSearchResponse.Content.ReadAsStringAsync(timeout.Token));
+            Assert.Equal(filesPerDecade - 1, scopedSearchJson.RootElement.GetProperty("totalFiles").GetInt32());
+
             var browsedNames = new HashSet<string>(StringComparer.Ordinal);
             for (var offset = 0; offset < filesPerDecade; offset += 25)
             {
@@ -119,6 +128,158 @@ public sealed class WebServerLibraryScaleTests(ITestOutputHelper output)
         finally
         {
             client?.Dispose();
+            server?.Stop();
+            await DeleteTemporaryDirectoryAsync(temporaryDirectory);
+        }
+    }
+
+    [Fact]
+    public async Task ScopedSearchUsesCachedFileSizesWhenVideosAreUnavailable()
+    {
+        var temporaryDirectory = Path.Combine(
+            Path.GetTempPath(), "RemotePlayLibraryCacheTests", Guid.NewGuid().ToString("N"));
+        var moviesRoot = Path.Combine(temporaryDirectory, "movies");
+        var searchDirectory = Path.Combine(moviesRoot, "@Master.Movies", "2000s");
+        var linkPath = Path.Combine(searchDirectory, "2026 - Linked.rplink");
+        var regularPath = Path.Combine(searchDirectory, "2026 - Regular.mkv");
+        var linkedTarget = Path.Combine(moviesRoot, "@Master.Movies", "other", "Linked.mkv");
+        var linkedSeriesPath = Path.Combine(searchDirectory, "2026 - Linked Series.rplink");
+        var linkedSeriesTarget = Path.Combine(moviesRoot, "@Master.Series", "2000s", "2026 - Linked Series");
+        var cachedScanUtc = DateTimeOffset.UtcNow.AddDays(-1);
+        var indexCachePath = Path.Combine(temporaryDirectory, "library-index.json");
+        Directory.CreateDirectory(searchDirectory);
+        File.WriteAllText(indexCachePath, JsonSerializer.Serialize(new LibraryIndexCache
+        {
+            RootPath = moviesRoot,
+            CreatedUtc = cachedScanUtc,
+            Files =
+            [
+                new LibraryFile("2026 - Linked", linkedTarget, WebPathHelpers.EncodePath(linkedTarget),
+                    "2000s", "2026 - Linked", 123, IsLink: true, LinkSourcePath: linkPath),
+                new LibraryFile("2026 - Regular", regularPath, WebPathHelpers.EncodePath(regularPath),
+                    "2000s", "2026 - Regular", 456),
+                new LibraryFile("2026 - Outside", linkedTarget + ".other", "", "other",
+                    "2026 - Outside", 789),
+                new LibraryFile("2026 - Series Episode 1", Path.Combine(linkedSeriesTarget, "Episode 1.mkv"),
+                    "", "2026 - Linked Series", "2026 - Linked Series Episode 1", 321,
+                    IsLink: true, LinkSourcePath: linkedSeriesPath),
+                new LibraryFile("2026 - Series Episode 2", Path.Combine(linkedSeriesTarget, "Episode 2.mkv"),
+                    "", "2026 - Linked Series", "2026 - Linked Series Episode 2", 654,
+                    IsLink: true, LinkSourcePath: linkedSeriesPath),
+            ],
+        }));
+
+        WebServer? server = null;
+        try
+        {
+            var started = WebServerTestServer.Start(port => new WebServer(
+                new AppConfig
+                {
+                    Port = port,
+                    AdditionalMoviesPaths = [moviesRoot],
+                    EnableLibraryPaging = true,
+                    MaxRequestsPerIpPerWindow = 0,
+                },
+                WebServerApiTests.BuildStubCallbacks(),
+                podcastTopPoolCacheFilePath: Path.Combine(temporaryDirectory, "podcast-top-pool.json"),
+                libraryIndexCacheFilePath: indexCachePath));
+            server = started.Server;
+            using var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{started.Port}") };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (server.LibraryStatus.CompletedUtc != cachedScanUtc)
+                await Task.Delay(20, timeout.Token);
+
+            var url = "/api/search?q=2026&limit=1&dir="
+                    + Uri.EscapeDataString(WebPathHelpers.EncodePath(searchDirectory));
+            using var firstResponse = await client.GetAsync(url, timeout.Token);
+            firstResponse.EnsureSuccessStatusCode();
+            using var first = JsonDocument.Parse(await firstResponse.Content.ReadAsStringAsync(timeout.Token));
+            Assert.Equal(2, first.RootElement.GetProperty("totalFiles").GetInt32());
+            Assert.True(first.RootElement.GetProperty("hasMoreFiles").GetBoolean());
+            var linked = first.RootElement.GetProperty("files")[0];
+            Assert.Equal(123, linked.GetProperty("sizeBytes").GetInt64());
+            Assert.True(linked.GetProperty("isLink").GetBoolean());
+            Assert.Equal(linkPath, WebPathHelpers.DecodePath(linked.GetProperty("linkPath").GetString()!));
+            Assert.Equal(linkedTarget, WebPathHelpers.DecodePath(linked.GetProperty("path").GetString()!));
+
+            using var secondResponse = await client.GetAsync(url + "&offset=1", timeout.Token);
+            secondResponse.EnsureSuccessStatusCode();
+            using var second = JsonDocument.Parse(await secondResponse.Content.ReadAsStringAsync(timeout.Token));
+            Assert.Equal(456, second.RootElement.GetProperty("files")[0].GetProperty("sizeBytes").GetInt64());
+            Assert.False(second.RootElement.GetProperty("hasMoreFiles").GetBoolean());
+        }
+        finally
+        {
+            server?.Stop();
+            await DeleteTemporaryDirectoryAsync(temporaryDirectory);
+        }
+    }
+
+    [Fact]
+    public async Task ScopedSearchInMasterMoviesExcludesSeriesFromFolderLinks()
+    {
+        var temporaryDirectory = Path.Combine(
+            Path.GetTempPath(), "RemotePlayLibrarySearchScopeTests", Guid.NewGuid().ToString("N"));
+        var moviesRoot = Path.Combine(temporaryDirectory, "movies");
+        var movieDecade = Path.Combine(moviesRoot, "@Master.Movies", "2000s");
+        var movieArchive = Path.Combine(moviesRoot, "@Master.Movies", "Archive");
+        var seriesFolder = Path.Combine(moviesRoot, "@Master.Series", "2000s", "2026 - Test Series");
+        Directory.CreateDirectory(movieDecade);
+        Directory.CreateDirectory(movieArchive);
+        Directory.CreateDirectory(seriesFolder);
+
+        File.WriteAllBytes(Path.Combine(movieDecade, "2026 - Regular Movie.mkv"), [0x52, 0x50, 0x01]);
+        var linkedMovieTarget = Path.Combine(movieArchive, "2026 - Linked Movie.mkv");
+        File.WriteAllBytes(linkedMovieTarget, [0x52, 0x50, 0x02]);
+        RplinkHelper.Create(Path.Combine(movieDecade, "2026 - Linked Movie.rplink"), linkedMovieTarget);
+        File.WriteAllBytes(Path.Combine(seriesFolder, "Episode 2026.mkv"), [0x52, 0x50, 0x03]);
+        RplinkHelper.Create(
+            Path.Combine(movieDecade, "2026 - Test Series.rplink"),
+            seriesFolder);
+
+        WebServer? server = null;
+        try
+        {
+            var started = WebServerTestServer.Start(port => new WebServer(
+                new AppConfig
+                {
+                    Port = port,
+                    AdditionalMoviesPaths = [moviesRoot],
+                    MaxRequestsPerIpPerWindow = 0,
+                },
+                WebServerApiTests.BuildStubCallbacks(),
+                podcastTopPoolCacheFilePath: Path.Combine(temporaryDirectory, "podcast-top-pool.json"),
+                libraryIndexCacheFilePath: Path.Combine(temporaryDirectory, "library-index.json")));
+            server = started.Server;
+            using var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{started.Port}") };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await WaitForLibraryScanAsync(client, timeout.Token);
+
+            using var globalResponse = await client.GetAsync("/api/search?q=2026", timeout.Token);
+            globalResponse.EnsureSuccessStatusCode();
+            using var globalSearch = JsonDocument.Parse(
+                await globalResponse.Content.ReadAsStringAsync(timeout.Token));
+            Assert.Equal(3, globalSearch.RootElement.GetProperty("totalFiles").GetInt32());
+            var searchFolder = Assert.Single(
+                globalSearch.RootElement.GetProperty("folders").EnumerateArray().ToArray());
+            Assert.Equal(
+                seriesFolder,
+                WebPathHelpers.DecodePath(searchFolder.GetProperty("dir").GetString()!));
+
+            var scopedUrl = "/api/search?q=2026&dir="
+                + Uri.EscapeDataString(WebPathHelpers.EncodePath(movieDecade));
+            using var scopedResponse = await client.GetAsync(scopedUrl, timeout.Token);
+            scopedResponse.EnsureSuccessStatusCode();
+            using var scopedSearch = JsonDocument.Parse(
+                await scopedResponse.Content.ReadAsStringAsync(timeout.Token));
+            var files = scopedSearch.RootElement.GetProperty("files").EnumerateArray().ToArray();
+            Assert.Equal(2, scopedSearch.RootElement.GetProperty("totalFiles").GetInt32());
+            Assert.Equal(
+                ["2026 - Linked Movie", "2026 - Regular Movie"],
+                files.Select(file => file.GetProperty("name").GetString()!).ToArray());
+        }
+        finally
+        {
             server?.Stop();
             await DeleteTemporaryDirectoryAsync(temporaryDirectory);
         }

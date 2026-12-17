@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Runtime.ExceptionServices;
 
 namespace RemotePlay;
@@ -10,10 +12,18 @@ namespace RemotePlay;
 /// inferred by searching for a same-name folder under <c>@Master.Series</c>, then
 /// <c>@Master.Anime</c>, before searching for a same-name video file under <c>@Master.Movies</c>.
 /// Year-prefixed names also search their corresponding decade folders, including legacy concrete
-/// paths to the old flat master layout.</summary>
+/// paths to the old flat master layout. Targets that are themselves <c>.rplink</c> files are
+/// followed with a bounded depth and cycle check.</summary>
 internal static class RplinkHelper
 {
     public const string Extension = ".rplink";
+    private const int MaxNestedRplinkDepth = 16;
+    private const uint InvalidFileAttributes = 0xFFFFFFFF;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "GetFileAttributesW")]
+    private static extern uint GetFileAttributesNative(string fileName);
 
     internal enum RplinkTargetStatus
     {
@@ -325,34 +335,17 @@ internal static class RplinkHelper
         if (isSeriesTarget && !Directory.Exists(targetPath))
             return new(RplinkTargetStatus.Missing, targetPath, null);
 
-        if (File.Exists(targetPath) || Directory.Exists(targetPath))
+        if (GetFileAttributesNative(targetPath) != InvalidFileAttributes)
             return new(RplinkTargetStatus.Resolved, targetPath, null);
 
-        try
-        {
-            _ = File.GetAttributes(targetPath);
-            return new(RplinkTargetStatus.Resolved, targetPath, null);
-        }
-        catch (FileNotFoundException)
-        {
+        var errorCode = Marshal.GetLastWin32Error();
+        if (errorCode is ErrorFileNotFound or ErrorPathNotFound)
             return new(RplinkTargetStatus.Missing, targetPath, null);
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return new(RplinkTargetStatus.Missing, targetPath, null);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            return new(RplinkTargetStatus.InaccessibleTarget, targetPath, BuildErrorDetails(ex));
-        }
-        catch (IOException ex)
-        {
-            return new(RplinkTargetStatus.InaccessibleTarget, targetPath, BuildErrorDetails(ex));
-        }
-        catch (Exception ex)
-        {
-            return new(RplinkTargetStatus.InaccessibleTarget, targetPath, BuildErrorDetails(ex));
-        }
+
+        var details = errorCode == 0
+            ? "Could not inspect target attributes."
+            : BuildErrorDetails(new Win32Exception(errorCode));
+        return new(RplinkTargetStatus.InaccessibleTarget, targetPath, details);
     }
 
     /// <summary>Creates (or overwrites) a <c>.rplink</c> file at <paramref name="linkPath"/>
@@ -397,7 +390,9 @@ internal static class RplinkHelper
         out bool isSeriesTarget,
         out bool missingMovieTarget,
         TargetLookupCache? targetLookupCache = null,
-        string? knownLibraryRoot = null)
+        string? knownLibraryRoot = null,
+        HashSet<string>? visitedRplinkPaths = null,
+        int recursionDepth = 0)
     {
         targetPath = string.Empty;
         error = null;
@@ -406,7 +401,16 @@ internal static class RplinkHelper
 
         try
         {
-            var raw = File.ReadAllText(rplinkPath).Trim().TrimStart('\uFEFF');
+            var fullRplinkPath = Path.GetFullPath(rplinkPath);
+            visitedRplinkPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (recursionDepth >= MaxNestedRplinkDepth
+                || !visitedRplinkPaths.Add(fullRplinkPath))
+            {
+                error = $"Nested .rplink target cycle or depth limit reached at '{fullRplinkPath}'.";
+                return false;
+            }
+
+            var raw = File.ReadAllText(fullRplinkPath).Trim().TrimStart('\uFEFF');
 
             // Some links may be stored with accidental wrapping quotes (for example,
             // copied shell strings). Quotes are not valid path characters, so trim
@@ -517,7 +521,17 @@ internal static class RplinkHelper
             // then fall back to the drive/share root.
             if (raw.StartsWith("@\\") || raw.StartsWith("@/"))
             {
-                var atRoot = ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot);
+                var anchorMasterDirectory = raw[2..]
+                    .Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault();
+                if (!string.Equals(anchorMasterDirectory, "@Master.Movies", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(anchorMasterDirectory, "@Master.Series", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(anchorMasterDirectory, "@Master.Anime", StringComparison.OrdinalIgnoreCase))
+                {
+                    anchorMasterDirectory = null;
+                }
+
+                var atRoot = ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot, anchorMasterDirectory);
                 if (string.IsNullOrEmpty(atRoot))
                 {
                     error = "Link root is unavailable for @-prefixed target.";
@@ -538,6 +552,21 @@ internal static class RplinkHelper
             {
                 targetPath = decadeTarget;
                 isSeriesTarget = decadeSeriesTarget;
+            }
+
+            if (IsRplinkFile(targetPath) && File.Exists(targetPath))
+            {
+                var nestedRplinkPath = targetPath;
+                return TryResolveTargetPath(
+                    nestedRplinkPath,
+                    out targetPath,
+                    out error,
+                    out isSeriesTarget,
+                    out missingMovieTarget,
+                    targetLookupCache,
+                    knownLibraryRoot,
+                    visitedRplinkPaths,
+                    recursionDepth + 1);
             }
 
             return true;
@@ -820,23 +849,20 @@ internal static class RplinkHelper
         return (year / 10 * 10).ToString(CultureInfo.InvariantCulture) + "s";
     }
 
-    private static string? ResolveAtPrefixRoot(string rplinkPath)
-    {
-        var linkDirectory = Path.GetDirectoryName(Path.GetFullPath(rplinkPath));
-        return FindMasterLibraryRoot(linkDirectory ?? string.Empty)
-            ?? Path.GetPathRoot(Path.GetFullPath(rplinkPath));
-    }
-
-    private static string? FindMasterLibraryRoot(string startingDirectory)
+    private static string? FindMasterLibraryRoot(
+        string startingDirectory,
+        string? expectedMasterDirectory = null)
     {
         var current = Path.GetFullPath(startingDirectory);
 
         while (!string.IsNullOrWhiteSpace(current))
         {
-            var hasMasterMovies = Directory.Exists(Path.Combine(current, "@Master.Movies"));
-            var hasMasterSeries = Directory.Exists(Path.Combine(current, "@Master.Series"));
-            var hasMasterAnime = Directory.Exists(Path.Combine(current, "@Master.Anime"));
-            if (hasMasterMovies || hasMasterSeries || hasMasterAnime)
+            var containsExpectedMaster = expectedMasterDirectory is not null
+                ? Directory.Exists(Path.Combine(current, expectedMasterDirectory))
+                : Directory.Exists(Path.Combine(current, "@Master.Movies"))
+                    || Directory.Exists(Path.Combine(current, "@Master.Series"))
+                    || Directory.Exists(Path.Combine(current, "@Master.Anime"));
+            if (containsExpectedMaster)
                 return current;
 
             var parent = Path.GetDirectoryName(current);
@@ -853,15 +879,31 @@ internal static class RplinkHelper
     }
 
     private static string? ResolveAtPrefixRoot(string rplinkPath, string? knownLibraryRoot)
+        => ResolveAtPrefixRoot(rplinkPath, knownLibraryRoot, expectedMasterDirectory: null);
+
+    private static string? ResolveAtPrefixRoot(
+        string rplinkPath,
+        string? knownLibraryRoot,
+        string? expectedMasterDirectory)
     {
         if (!string.IsNullOrWhiteSpace(knownLibraryRoot)
             && WebPathHelpers.IsUnderRoot(rplinkPath, knownLibraryRoot))
         {
-            return FindMasterLibraryRoot(knownLibraryRoot)
-                ?? ResolveAtPrefixRoot(rplinkPath);
+            return FindMasterLibraryRoot(knownLibraryRoot, expectedMasterDirectory)
+                ?? ResolveAtPrefixRootByMasterDirectory(rplinkPath, expectedMasterDirectory);
         }
 
-        return ResolveAtPrefixRoot(rplinkPath);
+        return ResolveAtPrefixRootByMasterDirectory(rplinkPath, expectedMasterDirectory);
+    }
+
+    private static string? ResolveAtPrefixRootByMasterDirectory(
+        string rplinkPath,
+        string? expectedMasterDirectory)
+    {
+        var fullLinkPath = Path.GetFullPath(rplinkPath);
+        var linkDirectory = Path.GetDirectoryName(fullLinkPath);
+        return FindMasterLibraryRoot(linkDirectory ?? string.Empty, expectedMasterDirectory)
+            ?? Path.GetPathRoot(fullLinkPath);
     }
 
     private static string BuildErrorDetails(Exception ex) =>

@@ -1,6 +1,6 @@
 # Repository Cleanup Plan
 
-**Status:** In progress. Phases 0–4 are complete. Phases 5–6 remain.
+**Status:** Complete. Phases 0–6 are complete.
 
 ## Goal
 
