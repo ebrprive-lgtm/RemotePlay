@@ -8,12 +8,16 @@ public static class VideoAdjustmentMapper
 {
     private const float NeutralTolerance = 0.0001f;
 
-    public static VideoAdjustmentValues Map(double brightness, double saturation)
+    public static VideoAdjustmentValues Map(
+        double brightness,
+        double saturation,
+        double contrast = 1,
+        double gamma = 1)
     {
         return new VideoAdjustmentValues(
             (float)(Math.Clamp(brightness, 0, 1) * 2),
-            1f,
-            1f,
+            (float)Math.Clamp(contrast, 0, 2),
+            (float)Math.Clamp(gamma, 0, 2),
             (float)Math.Clamp(saturation, 0, 2));
     }
 

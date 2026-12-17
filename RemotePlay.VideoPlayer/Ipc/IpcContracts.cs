@@ -53,9 +53,12 @@ public sealed record PlayCommand : IpcMessage
     public double StartPositionSeconds { get; init; }
     public double Volume { get; init; } = 1.0;
     public double Brightness { get; init; } = 0.5;
+    public double Contrast { get; init; } = 1.0;
+    public double Gamma { get; init; } = 1.0;
     public double Saturation { get; init; } = 1.0;
     public double Sharpness { get; init; } = 0.0;
     public double Zoom { get; init; } = 1.0;
+    public string VideoFraming { get; init; } = "fit";
     public double AudioBoost { get; init; } = 1.0;
     public double PlaybackSpeed { get; init; } = 1.0;
     public bool SubtitlesEnabled { get; init; } = true;
@@ -113,6 +116,16 @@ public sealed record SetBrightnessCommand : IpcMessage
     public required double Brightness { get; init; }
 }
 
+public sealed record SetContrastCommand : IpcMessage
+{
+    public required double Contrast { get; init; }
+}
+
+public sealed record SetGammaCommand : IpcMessage
+{
+    public required double Gamma { get; init; }
+}
+
 public sealed record SetSaturationCommand : IpcMessage
 {
     public required double Saturation { get; init; }
@@ -126,6 +139,11 @@ public sealed record SetSharpnessCommand : IpcMessage
 public sealed record SetZoomCommand : IpcMessage
 {
     public required double Zoom { get; init; }
+}
+
+public sealed record SetVideoFramingCommand : IpcMessage
+{
+    public required string VideoFraming { get; init; }
 }
 
 public sealed record SetAudioBoostCommand : IpcMessage

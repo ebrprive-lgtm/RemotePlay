@@ -467,6 +467,14 @@ internal sealed partial class WebServer
                 HandleBrightness(ctx);
                 break;
 
+            case "/api/contrast":
+                HandleContrast(ctx);
+                break;
+
+            case "/api/gamma":
+                HandleGamma(ctx);
+                break;
+
             case "/api/sharpness":
                 HandleSharpness(ctx);
                 break;
@@ -477,6 +485,10 @@ internal sealed partial class WebServer
 
             case "/api/zoom":
                 HandleZoom(ctx);
+                break;
+
+            case "/api/framing":
+                HandleVideoFraming(ctx);
                 break;
 
             case "/api/audio-boost":

@@ -28,6 +28,9 @@ public sealed partial class WebServerApiTests : IDisposable
     private readonly List<(string Url, string Name)> _liveTvPlayRequests = [];
     private readonly List<(string Url, string Title)> _radioPlayRequests = [];
     private readonly List<(string Path, double Position)> _videoPositionPlayRequests = [];
+    private readonly List<double> _contrastRequests = [];
+    private readonly List<double> _gammaRequests = [];
+    private readonly List<string> _videoFramingRequests = [];
     private PlaybackStatus _playbackStatus = new();
 
     public WebServerApiTests()
@@ -51,7 +54,10 @@ public sealed partial class WebServerApiTests : IDisposable
                 (url, title) => _radioPlayRequests.Add((url, title)),
                 (path, position) => _videoPositionPlayRequests.Add((path, position)),
                 () => _playbackStatus,
-                (url, name) => _liveTvPlayRequests.Add((url, name))),
+                (url, name) => _liveTvPlayRequests.Add((url, name)),
+                contrast: value => _contrastRequests.Add(value),
+                gamma: value => _gammaRequests.Add(value),
+                videoFraming: value => _videoFramingRequests.Add(value)),
             playbackHistory: playbackHistory,
             podcastFeedHttpClient: podcastFeedHttpClient,
             podcastFeedCacheTimeProvider: _podcastCacheTimeProvider,
@@ -69,6 +75,23 @@ public sealed partial class WebServerApiTests : IDisposable
         _podcastCatalogHttpClient.Dispose();
         if (Directory.Exists(_podcastTopPoolCacheDirectory))
             Directory.Delete(_podcastTopPoolCacheDirectory, recursive: true);
+    }
+
+    [Fact]
+    public async Task VideoDisplayApiValidatesAndForwardsNewControls()
+    {
+        using var contrastResponse = await _client.GetAsync("/api/contrast?value=1.25");
+        using var gammaResponse = await _client.GetAsync("/api/gamma?value=0.85");
+        using var framingResponse = await _client.GetAsync("/api/framing?value=Fill");
+        using var invalidFramingResponse = await _client.GetAsync("/api/framing?value=stretch");
+
+        Assert.Equal(HttpStatusCode.OK, contrastResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, gammaResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, framingResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidFramingResponse.StatusCode);
+        Assert.Equal(1.25, Assert.Single(_contrastRequests));
+        Assert.Equal(0.85, Assert.Single(_gammaRequests));
+        Assert.Equal("fill", Assert.Single(_videoFramingRequests));
     }
 
     private static HttpResponseMessage PodcastFeedResponse(
@@ -175,7 +198,10 @@ public sealed partial class WebServerApiTests : IDisposable
         Action<string, string>? radioPlay = null,
         Action<string, double>? videoPlayAtPosition = null,
         Func<PlaybackStatus>? getStatus = null,
-        Action<string, string>? liveTvPlay = null) => new()
+        Action<string, string>? liveTvPlay = null,
+        Action<double>? contrast = null,
+        Action<double>? gamma = null,
+        Action<string>? videoFraming = null) => new()
     {
         Play                  = _ => { },
         PlayNamed             = liveTvPlay ?? ((_, _) => { }),
@@ -188,9 +214,12 @@ public sealed partial class WebServerApiTests : IDisposable
         SetVolume             = _ => { },
         ToggleMute            = () => { },
         SetBrightness         = _ => { },
+        SetContrast           = contrast ?? (_ => { }),
+        SetGamma              = gamma ?? (_ => { }),
         SetSharpness          = _ => { },
         SetSaturation         = _ => { },
         SetZoom               = _ => { },
+        SetVideoFraming       = videoFraming ?? (_ => { }),
         SetAudioBoost         = _ => { },
         SetPlaybackSpeed      = _ => { },
         ToggleSubtitles       = () => { },

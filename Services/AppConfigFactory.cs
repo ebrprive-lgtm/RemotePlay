@@ -103,7 +103,10 @@ internal sealed class AppConfigFactory : IAppConfigFactory
         double zoom,
         double audioBoost,
         double playbackSpeed,
-        bool subtitlesEnabled)
+        bool subtitlesEnabled,
+        double contrast = 1,
+        double gamma = 1,
+        string videoFraming = "fit")
     {
         ArgumentNullException.ThrowIfNull(currentConfig);
 
@@ -111,8 +114,11 @@ internal sealed class AppConfigFactory : IAppConfigFactory
         {
             Volume           = volume,
             Brightness       = brightness,
+            Contrast         = contrast,
+            Gamma            = gamma,
             Sharpness        = sharpness,
             Zoom             = zoom,
+            VideoFraming     = videoFraming,
             AudioBoost       = audioBoost,
             PlaybackSpeed    = playbackSpeed,
             SubtitlesEnabled = subtitlesEnabled,

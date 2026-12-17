@@ -48,5 +48,8 @@ internal interface IAppConfigFactory
         double zoom,
         double audioBoost,
         double playbackSpeed,
-        bool subtitlesEnabled);
+        bool subtitlesEnabled,
+        double contrast = 1,
+        double gamma = 1,
+        string videoFraming = "fit");
 }

@@ -66,7 +66,10 @@ public sealed class IpcMessageJsonTests
         {
             MessageType = nameof(PlayCommand),
             FilePath = "https://example.com/live/stream.m3u8",
-            IsLiveTv = true
+            IsLiveTv = true,
+            Contrast = 1.25,
+            Gamma = 0.85,
+            VideoFraming = "fill"
         };
 
         var json = IpcMessageJson.Serialize(command, Options);
@@ -74,6 +77,9 @@ public sealed class IpcMessageJsonTests
 
         Assert.NotNull(deserialized);
         Assert.True(deserialized.IsLiveTv);
+        Assert.Equal(1.25, deserialized.Contrast);
+        Assert.Equal(0.85, deserialized.Gamma);
+        Assert.Equal("fill", deserialized.VideoFraming);
     }
 
     [Fact]

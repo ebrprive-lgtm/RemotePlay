@@ -104,7 +104,10 @@ public sealed class AppConfigFactoryTests
             zoom: 1.35,
             audioBoost: 1.5,
             playbackSpeed: 1.25,
-            subtitlesEnabled: true);
+            subtitlesEnabled: true,
+            contrast: 1.2,
+            gamma: 0.85,
+            videoFraming: "fill");
 
         Assert.Equal(6000, config.Port);
         Assert.True(config.UseHttps);
@@ -125,6 +128,9 @@ public sealed class AppConfigFactoryTests
         Assert.False(config.UseTrayIcon);
         Assert.Equal(0.7, config.Brightness);
         Assert.Equal(0.25, config.Sharpness);
+        Assert.Equal(1.2, config.Contrast);
+        Assert.Equal(0.85, config.Gamma);
+        Assert.Equal("fill", config.VideoFraming);
     }
 
     // ── Guard clauses

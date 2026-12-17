@@ -53,9 +53,14 @@ public partial class MainWindow : Window
     private double _volume = 1.0;
     private double _lastNonZeroVolume = 1.0;
     private double _brightness = 0.5;
+    private double _contrast = 1.0;
+    private double _gamma = 1.0;
     private double _saturation = 1.0;
     private double _sharpness;
     private double _zoom = 1.0;
+    private string _videoFraming = VideoFramingMapper.Fit;
+    private double _videoSourceWidth;
+    private double _videoSourceHeight;
     private double _audioBoost = 1.0;
     private double _playbackSpeed = 1.0;
     private bool _subtitlesEnabled = true;
@@ -202,6 +207,7 @@ public partial class MainWindow : Window
             };
             Console.WriteLine("[VideoPlayer] [5/7] Adding VideoView to visual tree...");
             VideoHost.Children.Add(_videoView);
+            _videoView.SizeChanged += (_, _) => ApplyVideoZoom();
             Console.WriteLine("[VideoPlayer] [5/7] Assigning MediaPlayer to VideoView...");
             _videoView.MediaPlayer = _mediaPlayer;
             PlayerDiagnostics.Info($"VideoView ready. IsLoaded={_videoView.IsLoaded}");
@@ -534,6 +540,8 @@ public partial class MainWindow : Window
                 SetFullscreenControlsSettingsCommand controls => DispatchFullscreenControlsSettings(controls),
                 SetAdjacentVideoTitlesCommand titles => DispatchAdjacentVideoTitles(titles),
                 SetBrightnessCommand bright => DispatchAction(() => { _brightness = bright.Brightness; ApplyVideoAdjustments(); }, message.MessageId),
+                SetContrastCommand contrast => DispatchAction(() => { _contrast = contrast.Contrast; ApplyVideoAdjustments(); }, message.MessageId),
+                SetGammaCommand gamma => DispatchAction(() => { _gamma = gamma.Gamma; ApplyVideoAdjustments(); }, message.MessageId),
                 SetSaturationCommand sat => DispatchAction(() => { _saturation = sat.Saturation; ApplyVideoAdjustments(); }, message.MessageId),
                 SetSharpnessCommand sharp => DispatchAction(() =>
                 {
@@ -541,6 +549,14 @@ public partial class MainWindow : Window
                     ReloadCurrentMediaForSharpness();
                 }, message.MessageId),
                 SetZoomCommand zoom => DispatchAction(() => { _zoom = zoom.Zoom; ApplyVideoZoom(); }, message.MessageId),
+                SetVideoFramingCommand framing => DispatchAction(() =>
+                {
+                    if (VideoFramingMapper.TryNormalize(framing.VideoFraming, out var normalizedFraming))
+                    {
+                        _videoFraming = normalizedFraming;
+                        ApplyVideoZoom();
+                    }
+                }, message.MessageId),
                 SetAudioBoostCommand boost => DispatchAction(() => { _audioBoost = boost.AudioBoost; ApplyAudioLevel(); }, message.MessageId),
                 SetPlaybackSpeedCommand speed => DispatchAction(() => { _playbackSpeed = speed.PlaybackSpeed; _mediaPlayer?.SetRate((float)_playbackSpeed); }, message.MessageId),
                 SetSubtitlesEnabledCommand subs => DispatchAction(() => { _subtitlesEnabled = subs.Enabled; _mediaPlayer?.SetSpu(subs.Enabled ? 0 : -1); }, message.MessageId),
@@ -670,9 +686,16 @@ public partial class MainWindow : Window
         if (_volume > 0)
             _lastNonZeroVolume = _volume;
         _brightness = cmd.Brightness;
+        _contrast = cmd.Contrast;
+        _gamma = cmd.Gamma;
         _saturation = cmd.Saturation;
         _sharpness = cmd.Sharpness;
         _zoom = cmd.Zoom;
+        _videoFraming = VideoFramingMapper.TryNormalize(cmd.VideoFraming, out var normalizedFraming)
+            ? normalizedFraming
+            : VideoFramingMapper.Fit;
+        _videoSourceWidth = 0;
+        _videoSourceHeight = 0;
         _audioBoost = cmd.AudioBoost;
         _playbackSpeed = cmd.PlaybackSpeed;
         _subtitlesEnabled = cmd.SubtitlesEnabled;
@@ -752,11 +775,11 @@ public partial class MainWindow : Window
             using var media = new Media(libVlc, new Uri(cmd.FilePath, UriKind.Absolute));
             media.AddOption(":avcodec-hw=none");
 
-            if (_sharpness > 0)
+            var sharpness = VideoSharpnessMapper.Map(_sharpness);
+            if (sharpness.Enabled)
             {
-                var sigma = 0.5 + (_sharpness * 5.0);
-                media.AddOption(":video-filter=sharpen");
-                media.AddOption($":sharpen-sigma={sigma.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}");
+                media.AddOption($":video-filter={VideoSharpnessMapper.FilterChain}");
+                media.AddOption($":sharpen-sigma={sharpness.Sigma.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}");
             }
 
             if (cmd.ForceSwAudio)
@@ -914,7 +937,7 @@ public partial class MainWindow : Window
         if (_mediaPlayer is null)
             return;
 
-        var adjustments = VideoAdjustmentMapper.Map(_brightness, _saturation);
+        var adjustments = VideoAdjustmentMapper.Map(_brightness, _saturation, _contrast, _gamma);
         var requiresAdjustment = VideoAdjustmentMapper.RequiresAdjustment(adjustments);
         _mediaPlayer.SetAdjustInt(VideoAdjustOption.Enable, requiresAdjustment ? 1 : 0);
         if (!requiresAdjustment)
@@ -931,7 +954,44 @@ public partial class MainWindow : Window
         if (_mediaPlayer is null)
             return;
 
-        _mediaPlayer.Scale = Math.Abs(_zoom - 1) < 0.0001 ? 0 : (float)_zoom;
+        if (_videoFraming == VideoFramingMapper.Fit && Math.Abs(_zoom - 1) < 0.0001)
+        {
+            _mediaPlayer.Scale = 0;
+            return;
+        }
+
+        var viewportWidth = _videoView?.ActualWidth ?? 0;
+        var viewportHeight = _videoView?.ActualHeight ?? 0;
+        if (_videoSourceWidth <= 0 || _videoSourceHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0)
+        {
+            _mediaPlayer.Scale = (float)_zoom;
+            return;
+        }
+
+        var fitScale = Math.Min(viewportWidth / _videoSourceWidth, viewportHeight / _videoSourceHeight);
+        var framingScale = VideoFramingMapper.GetScale(
+            _videoFraming,
+            _videoSourceWidth,
+            _videoSourceHeight,
+            viewportWidth,
+            viewportHeight);
+        _mediaPlayer.Scale = (float)(fitScale * framingScale * _zoom);
+    }
+
+    private void UpdateVideoSourceDimensions()
+    {
+        try
+        {
+            var videoTrack = _mediaPlayer?.Media?.Tracks.FirstOrDefault(track => track.TrackType == TrackType.Video);
+            _videoSourceWidth = videoTrack?.Data.Video.Width ?? 0;
+            _videoSourceHeight = videoTrack?.Data.Video.Height ?? 0;
+        }
+        catch (Exception ex)
+        {
+            _videoSourceWidth = 0;
+            _videoSourceHeight = 0;
+            PlayerDiagnostics.Error("Could not read video dimensions for framing", ex);
+        }
     }
 
     private double GetPositionSeconds()
@@ -989,6 +1049,7 @@ public partial class MainWindow : Window
             UpdatePlaybackToggleButton();
             if (_activePlayCommand is { } command)
                 PositionOnDisplay(command.TargetDisplayIndex);
+            UpdateVideoSourceDimensions();
             ApplyVideoAdjustments();
             ApplyVideoZoom();
             UpdatePlaybackControlsProgress();

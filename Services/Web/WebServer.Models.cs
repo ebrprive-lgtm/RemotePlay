@@ -17,9 +17,12 @@ internal sealed record PlaybackStatus
     public double ResumePositionSeconds { get; init; }
     public bool SmartResumeApplied { get; init; }
     public double Brightness { get; init; }
+    public double Contrast { get; init; } = 1;
+    public double Gamma { get; init; } = 1;
     public double Sharpness { get; init; }
     public double Saturation { get; init; } = 1;
     public double Zoom { get; init; } = 1;
+    public string VideoFraming { get; init; } = "fit";
     public double AudioBoost { get; init; } = 1;
     public double PlaybackSpeed { get; init; } = 1;
     public bool SubtitlesEnabled { get; init; }

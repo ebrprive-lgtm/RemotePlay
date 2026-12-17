@@ -224,8 +224,11 @@ internal sealed class VideoPlayerProcessManager : IDisposable
                     IsLiveTv = lastKnownState.IsLiveTv,
                     Volume = lastKnownState.Volume,
                     Brightness = lastKnownState.Brightness,
+                    Contrast = lastKnownState.Contrast,
+                    Gamma = lastKnownState.Gamma,
                     Saturation = lastKnownState.Saturation,
                     Zoom = lastKnownState.Zoom,
+                    VideoFraming = lastKnownState.VideoFraming,
                     AudioBoost = lastKnownState.AudioBoost,
                     PlaybackSpeed = lastKnownState.PlaybackSpeed,
                     SubtitlesEnabled = lastKnownState.SubtitlesEnabled,
@@ -371,8 +374,11 @@ internal sealed class VideoPlayerProcessManager : IDisposable
                     DisplayIndex = _lastKnownState.DisplayIndex, // Preserve display
                     Volume = _lastKnownState.Volume,
                     Brightness = _lastKnownState.Brightness,
+                    Contrast = _lastKnownState.Contrast,
+                    Gamma = _lastKnownState.Gamma,
                     Saturation = _lastKnownState.Saturation,
                     Zoom = _lastKnownState.Zoom,
+                    VideoFraming = _lastKnownState.VideoFraming,
                     AudioBoost = _lastKnownState.AudioBoost,
                     PlaybackSpeed = _lastKnownState.PlaybackSpeed,
                     SubtitlesEnabled = _lastKnownState.SubtitlesEnabled
@@ -409,8 +415,11 @@ internal sealed class VideoPlayerProcessManager : IDisposable
             DisplayIndex = cmd.TargetDisplayIndex,
             Volume = cmd.Volume,
             Brightness = cmd.Brightness,
+            Contrast = cmd.Contrast,
+            Gamma = cmd.Gamma,
             Saturation = cmd.Saturation,
             Zoom = cmd.Zoom,
+            VideoFraming = cmd.VideoFraming,
             AudioBoost = cmd.AudioBoost,
             PlaybackSpeed = cmd.PlaybackSpeed,
             SubtitlesEnabled = cmd.SubtitlesEnabled
@@ -533,6 +542,26 @@ internal sealed class VideoPlayerProcessManager : IDisposable
         }, ct);
     }
 
+    public Task SendSetContrastAsync(double contrast, CancellationToken ct = default)
+    {
+        _lastKnownState.Contrast = contrast;
+        return SendCommandAsync<AcknowledgmentResponse>(new SetContrastCommand
+        {
+            MessageType = nameof(SetContrastCommand),
+            Contrast = contrast
+        }, ct);
+    }
+
+    public Task SendSetGammaAsync(double gamma, CancellationToken ct = default)
+    {
+        _lastKnownState.Gamma = gamma;
+        return SendCommandAsync<AcknowledgmentResponse>(new SetGammaCommand
+        {
+            MessageType = nameof(SetGammaCommand),
+            Gamma = gamma
+        }, ct);
+    }
+
     public Task SendSetSaturationAsync(double saturation, CancellationToken ct = default)
     {
         _lastKnownState.Saturation = saturation;
@@ -557,6 +586,16 @@ internal sealed class VideoPlayerProcessManager : IDisposable
         {
             MessageType = nameof(SetZoomCommand),
             Zoom = zoom
+        }, ct);
+    }
+
+    public Task SendSetVideoFramingAsync(string videoFraming, CancellationToken ct = default)
+    {
+        _lastKnownState.VideoFraming = videoFraming;
+        return SendCommandAsync<AcknowledgmentResponse>(new SetVideoFramingCommand
+        {
+            MessageType = nameof(SetVideoFramingCommand),
+            VideoFraming = videoFraming
         }, ct);
     }
 
@@ -845,8 +884,11 @@ internal sealed class VideoPlayerProcessManager : IDisposable
         public int DisplayIndex { get; set; }
         public double Volume { get; set; } = 1.0;
         public double Brightness { get; set; } = 0.5;
+        public double Contrast { get; set; } = 1.0;
+        public double Gamma { get; set; } = 1.0;
         public double Saturation { get; set; } = 1.0;
         public double Zoom { get; set; } = 1.0;
+        public string VideoFraming { get; set; } = "fit";
         public double AudioBoost { get; set; } = 1.0;
         public double PlaybackSpeed { get; set; } = 1.0;
         public bool SubtitlesEnabled { get; set; } = true;

@@ -224,9 +224,12 @@ public partial class MainWindow
                 StartPositionSeconds = Math.Max(0, startPositionSeconds),
                 Volume = _volume,
                 Brightness = _brightness,
+                Contrast = _contrast,
+                Gamma = _gamma,
                 Saturation = _saturation,
                 Sharpness = _sharpness,
                 Zoom = _zoom,
+                VideoFraming = _videoFraming,
                 AudioBoost = _audioBoost,
                 PlaybackSpeed = _playbackSpeed,
                 SubtitlesEnabled = _subtitlesEnabled,
@@ -474,6 +477,36 @@ public partial class MainWindow
         }
     }
 
+    private async void UpdateVideoContrastIsolated()
+    {
+        if (_videoPlayerManager is null)
+            return;
+
+        try
+        {
+            await _videoPlayerManager.SendSetContrastAsync(_contrast);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("[Video] Contrast update error", ex);
+        }
+    }
+
+    private async void UpdateVideoGammaIsolated()
+    {
+        if (_videoPlayerManager is null)
+            return;
+
+        try
+        {
+            await _videoPlayerManager.SendSetGammaAsync(_gamma);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("[Video] Gamma update error", ex);
+        }
+    }
+
     private async void UpdateVideoSaturationIsolated()
     {
         if (_videoPlayerManager is null)
@@ -516,6 +549,21 @@ public partial class MainWindow
         catch (Exception ex)
         {
             Logger.Error("[Video] Zoom update error", ex);
+        }
+    }
+
+    private async void UpdateVideoFramingIsolated()
+    {
+        if (_videoPlayerManager is null)
+            return;
+
+        try
+        {
+            await _videoPlayerManager.SendSetVideoFramingAsync(_videoFraming);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("[Video] Framing update error", ex);
         }
     }
 

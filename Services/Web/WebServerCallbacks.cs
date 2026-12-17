@@ -18,9 +18,12 @@ internal sealed class WebServerCallbacks
     public required Action<double> SetVolume { get; init; }
     public required Action ToggleMute { get; init; }
     public required Action<double> SetBrightness { get; init; }
+    public required Action<double> SetContrast { get; init; }
+    public required Action<double> SetGamma { get; init; }
     public required Action<double> SetSharpness { get; init; }
     public required Action<double> SetSaturation { get; init; }
     public required Action<double> SetZoom { get; init; }
+    public required Action<string> SetVideoFraming { get; init; }
     public required Action<double> SetAudioBoost { get; init; }
     public required Action<double> SetPlaybackSpeed { get; init; }
     public required Action ToggleSubtitles { get; init; }

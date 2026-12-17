@@ -2101,6 +2101,38 @@ async function setBrightness(value) {
   document.getElementById('brightness-label').textContent = Math.round(brightness * 100) + '%';
   await api('/api/brightness?value=' + encodeURIComponent(brightness.toFixed(2)));
 }
+async function setContrast(value) {
+  if (_isLocalVideoActive()) return;
+  const parsed = parseFloat(value);
+  const contrast = Math.max(0.5, Math.min(1.5, Number.isFinite(parsed) ? parsed : 1));
+  contrastPendingUntil = Date.now() + 1500;
+  document.getElementById('contrast').value = contrast.toFixed(2);
+  document.getElementById('contrast-label').textContent = Math.round(contrast * 100) + '%';
+  await api('/api/contrast?value=' + encodeURIComponent(contrast.toFixed(2)));
+}
+async function setGamma(value) {
+  if (_isLocalVideoActive()) return;
+  const parsed = parseFloat(value);
+  const gamma = Math.max(0.5, Math.min(1.5, Number.isFinite(parsed) ? parsed : 1));
+  gammaPendingUntil = Date.now() + 1500;
+  document.getElementById('gamma').value = gamma.toFixed(2);
+  document.getElementById('gamma-label').textContent = Math.round(gamma * 100) + '%';
+  await api('/api/gamma?value=' + encodeURIComponent(gamma.toFixed(2)));
+}
+function syncVideoFramingButtons(value) {
+  const framing = ['fit', 'fill', 'original'].includes(value) ? value : 'fit';
+  document.querySelectorAll('.framing-option').forEach((button) => {
+    const active = button.dataset.framing === framing;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+async function setVideoFraming(value) {
+  if (_isLocalVideoActive()) return;
+  const framing = ['fit', 'fill', 'original'].includes(value) ? value : 'fit';
+  syncVideoFramingButtons(framing);
+  await api('/api/framing?value=' + encodeURIComponent(framing));
+}
 async function setSaturation(value) {
   if (_isLocalVideoActive()) return;
   const parsed = parseFloat(value);
@@ -2156,6 +2188,14 @@ function resetBrightnessMid() {
   haptic(8);
   setBrightness(0.5);
 }
+function resetContrastDefault() {
+  haptic(8);
+  setContrast(1);
+}
+function resetGammaDefault() {
+  haptic(8);
+  setGamma(1);
+}
 function resetSaturationMid() {
   haptic(8);
   setSaturation(1);
@@ -2168,7 +2208,18 @@ function resetZoomDefault() {
   haptic(8);
   commitZoom(1);
 }
-const DEFAULT_PROFILE = { volume: 1, boost: 0, eqPreset: -1, brightness: 0.5, sharpness: 0, saturation: 1, zoom: 1, speed: 1 };
+async function resetDisplayControls() {
+  haptic([18, 30, 18]);
+  await setVideoFraming('fit');
+  await setBrightness(0.5);
+  await setSharpness(0);
+  await setSaturation(1);
+  await setContrast(1);
+  await setGamma(1);
+  await commitZoom(1);
+  setStatus('Display controls reset.');
+}
+const DEFAULT_PROFILE = { volume: 1, boost: 0, eqPreset: -1, brightness: 0.5, contrast: 1, gamma: 1, sharpness: 0, saturation: 1, zoom: 1, videoFraming: 'fit', speed: 1 };
 let _profileHoldTimer = null;
 let _profileHoldFired = false;
 function _getProfiles() {
@@ -2194,9 +2245,12 @@ function _currentSettings() {
     boost,
     eqPreset: Number.isInteger(_lastEqPreset) ? _lastEqPreset : -1,
     brightness: parseFloat(document.getElementById('brightness').value) || 0.5,
+    contrast: parseFloat(document.getElementById('contrast').value) || 1,
+    gamma: parseFloat(document.getElementById('gamma').value) || 1,
     sharpness: parseFloat(document.getElementById('sharpness').value) || 0,
     saturation: parseFloat(document.getElementById('saturation').value) || 1,
     zoom: parseFloat(document.getElementById('zoom').value) || 1,
+    videoFraming: document.querySelector('.framing-option.active')?.dataset.framing || 'fit',
     speed: currentPlaybackSpeed || 1,
   };
 }
@@ -2261,9 +2315,12 @@ async function applyProfile(n) {
   else { await setAudioBoost(profile.boost); }
   if (typeof storedProfile.eqPreset === 'number') await setEqPreset(profile.eqPreset);
   await setBrightness(profile.brightness);
+  await setContrast(profile.contrast);
+  await setGamma(profile.gamma);
   await setSharpness(profile.sharpness);
   await setSaturation(profile.saturation);
   await commitZoom(profile.zoom);
+  await setVideoFraming(profile.videoFraming);
   await setPlaybackSpeed(profile.speed);
   setStatus('Profile ' + n + ' applied.');
 }
@@ -2325,10 +2382,10 @@ function updateTrackControls(s) {
   renderTrackSelect(audioSelect, audioTracks, s.currentAudioTrackId);
   renderTrackSelect(subtitleSelect, subtitleTracks, s.currentSubtitleTrackId);
   if (showChapters) renderTrackSelect(chapterSelect, chapters, s.currentChapter ?? -1);
-  audioGroup.style.display = showAudio ? 'flex' : 'none';
-  subtitleGroup.style.display = showSubtitles ? 'flex' : 'none';
+  audioGroup.style.display = showAudio ? 'grid' : 'none';
+  subtitleGroup.style.display = showSubtitles ? 'grid' : 'none';
   if (chapterGroup) chapterGroup.style.display = showChapters ? 'flex' : 'none';
-  const showAny = showAudio || showSubtitles || showChapters;
+  const showAny = showChapters;
   trackControls.style.display = showAny ? 'flex' : 'none';
   renderEqPresets(s.eqPreset ?? -1);
   const eqWrap = document.getElementById('eq-select-wrap');
@@ -2516,6 +2573,7 @@ function updateQueueControls(s) {
     if (item.path) queuedVideos.add(item.path);
   }
   syncQueuedCards();
+  if (card) card.classList.toggle('queue-empty-hidden', queue.length === 0);
   if (!queue.length) {
     list.innerHTML = '<div class="queue-empty">Queue is empty</div>';
     return;

@@ -314,6 +314,8 @@ let cardHoldTimer = null,
 let zoomDragging = false;
 let sharpnessDragging = false;
 let brightnessPendingUntil = 0;
+let contrastPendingUntil = 0;
+let gammaPendingUntil = 0;
 let saturationPendingUntil = 0;
 let sharpnessPendingUntil = 0;
 let zoomPendingUntil = 0;
@@ -1180,6 +1182,16 @@ async function pollStatus() {
         document.getElementById('brightness').value = brightness;
         document.getElementById('brightness-label').textContent = Math.round(brightness * 100) + '%';
       }
+      const contrast = Math.max(0.5, Math.min(1.5, Number(s.contrast) || 1));
+      if (Date.now() >= contrastPendingUntil) {
+        document.getElementById('contrast').value = contrast;
+        document.getElementById('contrast-label').textContent = Math.round(contrast * 100) + '%';
+      }
+      const gamma = Math.max(0.5, Math.min(1.5, Number(s.gamma) || 1));
+      if (Date.now() >= gammaPendingUntil) {
+        document.getElementById('gamma').value = gamma;
+        document.getElementById('gamma-label').textContent = Math.round(gamma * 100) + '%';
+      }
       const rawSaturation = Number(s.saturation);
       const saturation = Math.max(
         0,
@@ -1201,6 +1213,7 @@ async function pollStatus() {
         document.getElementById('zoom').value = zoom;
         document.getElementById('zoom-label').textContent = Math.round(zoom * 100) + '%';
       }
+      syncVideoFramingButtons(s.videoFraming || 'fit');
       updateResumePrompt(s);
       const progress = document.getElementById('progress');
       if (s.duration > 0) {

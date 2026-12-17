@@ -44,6 +44,34 @@ public partial class MainWindow
         });
     }
 
+    private void SetContrast(double contrast)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _contrast = Math.Clamp(contrast, 0.5, 1.5);
+            ApplyBrightnessOverlay();
+            if (_videoPlayerManager is { IsProcessRunning: true, IsConnected: true })
+                UpdateVideoContrastIsolated();
+
+            SaveCurrentMoviePreferences();
+            SavePlaybackPreferences();
+        });
+    }
+
+    private void SetGamma(double gamma)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _gamma = Math.Clamp(gamma, 0.5, 1.5);
+            ApplyBrightnessOverlay();
+            if (_videoPlayerManager is { IsProcessRunning: true, IsConnected: true })
+                UpdateVideoGammaIsolated();
+
+            SaveCurrentMoviePreferences();
+            SavePlaybackPreferences();
+        });
+    }
+
     private void SetAudioBoost(double audioBoost)
     {
         Dispatcher.Invoke(() =>
@@ -99,6 +127,26 @@ public partial class MainWindow
             ApplyVideoZoom();
             if (_videoPlayerManager is { IsProcessRunning: true, IsConnected: true })
                 UpdateVideoZoomIsolated();
+
+            SaveCurrentMoviePreferences();
+            SavePlaybackPreferences();
+        });
+    }
+
+    private void SetVideoFraming(string videoFraming)
+    {
+        if (!VideoFramingMapper.TryNormalize(videoFraming, out var normalizedFraming))
+        {
+            Logger.Warning("VideoPlayback", $"Unsupported video framing mode: {videoFraming}");
+            return;
+        }
+
+        Dispatcher.Invoke(() =>
+        {
+            _videoFraming = normalizedFraming;
+            ApplyVideoZoom();
+            if (_videoPlayerManager is { IsProcessRunning: true, IsConnected: true })
+                UpdateVideoFramingIsolated();
 
             SaveCurrentMoviePreferences();
             SavePlaybackPreferences();
@@ -176,9 +224,12 @@ public partial class MainWindow
         _playbackHistory.SavePreferences(_currentFilePath, new MoviePlaybackPreferences
         {
             Brightness = _brightness,
+            Contrast = _contrast,
+            Gamma = _gamma,
             Sharpness = _sharpness,
             Saturation = _saturation,
             Zoom = _zoom,
+            VideoFraming = _videoFraming,
             ForceSwAudio = _forceSwAudio
         });
     }
@@ -213,25 +264,28 @@ public partial class MainWindow
         {
             var zoom = Math.Clamp(_zoom, 0.5, 2);
 
-            // Keep VLC in auto-fit mode and apply smooth UI zoom as a visual transform.
+            // Keep VLC in auto-fit mode and use a visual transform for framing and zoom.
             _mediaPlayer.Scale = 0f;
 
-            if (Math.Abs(zoom - 1) < 0.0001)
+            var width = Math.Max(0, VideoPlayer.ActualWidth);
+            var height = Math.Max(0, VideoPlayer.ActualHeight);
+            var videoTrack = _codecInfo?.VideoTracks.FirstOrDefault();
+            var framingScale = VideoFramingMapper.GetScale(
+                _videoFraming,
+                videoTrack?.Width ?? 0,
+                videoTrack?.Height ?? 0,
+                width,
+                height);
+            var scale = zoom * framingScale;
+
+            if (Math.Abs(scale - 1) < 0.0001)
             {
                 VideoPlayer.RenderTransform = System.Windows.Media.Transform.Identity;
                 return;
             }
 
-            var width = Math.Max(0, VideoPlayer.ActualWidth);
-            var height = Math.Max(0, VideoPlayer.ActualHeight);
-            var offsetX = -((zoom - 1) * width) / 2;
-            var offsetY = -((zoom - 1) * height) / 2;
-
-            var transform = new System.Windows.Media.TransformGroup();
-            transform.Children.Add(new System.Windows.Media.ScaleTransform(zoom, zoom));
-            transform.Children.Add(new System.Windows.Media.TranslateTransform(offsetX, offsetY));
-            VideoPlayer.RenderTransformOrigin = new System.Windows.Point(0, 0);
-            VideoPlayer.RenderTransform = transform;
+            VideoPlayer.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            VideoPlayer.RenderTransform = new System.Windows.Media.ScaleTransform(scale, scale);
         }
         catch (Exception ex)
         {
@@ -248,7 +302,7 @@ public partial class MainWindow
         // Saturation uses 1.0 as neutral.
         try
         {
-            var adjustments = VideoAdjustmentMapper.Map(_brightness, _saturation);
+            var adjustments = VideoAdjustmentMapper.Map(_brightness, _saturation, _contrast, _gamma);
             var requiresAdjustment = VideoAdjustmentMapper.RequiresAdjustment(adjustments);
 
             _mediaPlayer.SetAdjustInt(VideoAdjustOption.Enable, requiresAdjustment ? 1 : 0);
@@ -281,15 +335,13 @@ public partial class MainWindow
     {
         ArgumentNullException.ThrowIfNull(media);
 
-        if (_sharpness <= 0.001)
+        var sharpness = VideoSharpnessMapper.Map(_sharpness);
+        if (!sharpness.Enabled)
             return;
 
-        // VLC sharpen filter is configured at media start time.
-        // Use a stronger non-linear mapping so mid slider values remain visible.
-        var sigma = Math.Clamp(0.1 + (_sharpness * _sharpness * 9.9), 0.1, 10);
-        media.AddOption(":video-filter=sharpen");
-        media.AddOption($":sharpen-sigma={sigma.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}");
-        Logger.Info($"[Video] Sharpness enabled: slider={_sharpness:0.##}, sigma={sigma:0.##}");
+        media.AddOption($":video-filter={VideoSharpnessMapper.FilterChain}");
+        media.AddOption($":sharpen-sigma={sharpness.Sigma.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}");
+        Logger.Info($"[Video] Sharpness enabled: slider={_sharpness:0.##}, sigma={sharpness.Sigma:0.##}");
     }
 
     private void SavePlaybackPreferences()
@@ -302,7 +354,10 @@ public partial class MainWindow
             _zoom,
             _audioBoost,
             _playbackSpeed,
-            _subtitlesEnabled);
+            _subtitlesEnabled,
+            _contrast,
+            _gamma,
+            _videoFraming);
 
         _appConfigService.Save(updatedConfig);
     }

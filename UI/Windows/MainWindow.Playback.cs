@@ -329,6 +329,12 @@ public partial class MainWindow
 
     private void ApplyStoredMoviePreferences(string filePath)
     {
+        _contrast = Math.Clamp(_config.Contrast, 0.5, 1.5);
+        _gamma = Math.Clamp(_config.Gamma, 0.5, 1.5);
+        _videoFraming = VideoFramingMapper.TryNormalize(_config.VideoFraming, out var savedVideoFraming)
+            ? savedVideoFraming
+            : VideoFramingMapper.Fit;
+
         var preferences = _playbackHistory.GetPreferences(filePath);
         if (preferences is null)
             return;
@@ -337,9 +343,14 @@ public partial class MainWindow
         try
         {
             _brightness = Math.Clamp(preferences.Brightness, 0, 1);
+            _contrast = Math.Clamp(preferences.Contrast, 0.5, 1.5);
+            _gamma = Math.Clamp(preferences.Gamma, 0.5, 1.5);
             _sharpness = Math.Clamp(preferences.Sharpness, 0, 1);
             _saturation = Math.Clamp(preferences.Saturation, 0, 2);
             _zoom = Math.Clamp(preferences.Zoom, 0.5, 2);
+            _videoFraming = VideoFramingMapper.TryNormalize(preferences.VideoFraming, out var movieFraming)
+                ? movieFraming
+                : VideoFramingMapper.Fit;
             _forceSwAudio = preferences.ForceSwAudio;
         }
         finally
@@ -657,6 +668,7 @@ public partial class MainWindow
 
             // Capture codec/track info while media is active and tracks are populated.
             _codecInfo = CaptureCodecInfo();
+            ApplyVideoZoom();
 
             ApplySubtitleSelection("OnMediaPlaying");
 
@@ -1063,8 +1075,11 @@ public partial class MainWindow
                 ResumePositionSeconds = Math.Max(0, _pendingResumePosition?.TotalSeconds ?? 0),
                 SmartResumeApplied = _smartResumeApplied,
                 Brightness = _brightness,
+                Contrast = _contrast,
+                Gamma = _gamma,
                 Sharpness = _sharpness,
                 Saturation = _saturation,
+                VideoFraming = _videoFraming,
                 AudioBoost = _audioBoost,
                 PlaybackSpeed = _playbackSpeed,
                 Zoom = _zoom,
@@ -1356,9 +1371,12 @@ public partial class MainWindow
             SetVolume = SetVolume,
             ToggleMute = ToggleMute,
             SetBrightness = SetBrightness,
+            SetContrast = SetContrast,
+            SetGamma = SetGamma,
             SetSharpness = SetSharpness,
             SetSaturation = SetSaturation,
             SetZoom = SetZoom,
+            SetVideoFraming = SetVideoFraming,
             SetAudioBoost = SetAudioBoost,
             SetPlaybackSpeed = SetPlaybackSpeed,
             ToggleSubtitles = ToggleSubtitles,

@@ -66,9 +66,12 @@ public partial class MainWindow : Window
     private bool _smartResumeApplied;
     private string _lastPlaybackError = string.Empty;
     private double _brightness;
+    private double _contrast = 1;
+    private double _gamma = 1;
     private double _sharpness;
     private double _saturation;
     private double _zoom = 1;
+    private string _videoFraming = VideoFramingMapper.Fit;
     private double _volume = 1;
     private double _audioBoost = 1;
     private double _playbackSpeed = 1;
@@ -173,6 +176,11 @@ public partial class MainWindow : Window
             _config = _appConfigService.Load();
             _volume = Math.Clamp(_config.Volume, 0, 1);
             _brightness = Math.Clamp(_config.Brightness, 0, 1);
+            _contrast = Math.Clamp(_config.Contrast, 0.5, 1.5);
+            _gamma = Math.Clamp(_config.Gamma, 0.5, 1.5);
+            _videoFraming = VideoFramingMapper.TryNormalize(_config.VideoFraming, out var savedVideoFraming)
+                ? savedVideoFraming
+                : VideoFramingMapper.Fit;
             _saturation = 1;
             _zoom = Math.Clamp(_config.Zoom, 1, 2);
             _audioBoost = Math.Clamp(_config.AudioBoost, 1, 2);
@@ -183,6 +191,11 @@ public partial class MainWindow : Window
             _libVlc = new LibVLC();
             _mediaPlayer = new MediaPlayer(_libVlc);
             VideoPlayer.MediaPlayer = _mediaPlayer;
+            VideoPlayer.SizeChanged += (_, _) =>
+            {
+                if (_mediaPlayer.Media is not null)
+                    ApplyVideoZoom();
+            };
             _musicPlayer = new RemotePlay.Services.MusicPlayer();
             _musicPlayer.SetDevice(_config.MusicAudioDeviceId);
             _radioPlayer  = new RemotePlay.Services.RadioPlayer();

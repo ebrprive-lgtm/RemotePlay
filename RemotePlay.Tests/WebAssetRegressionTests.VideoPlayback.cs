@@ -21,9 +21,11 @@ public sealed partial class WebAssetRegressionTests
     }
 
     [Fact]
-    public void TrackOptionsCardIsHiddenWhenPlaybackHasNoAvailableTrackControls()
+    public void TrackOptionsCardIsHiddenWhenNoChapterControlsAreAvailable()
     {
         var playbackJs = ReadWebAsset("app-playback.js");
+        var html = ReadWebAsset("index.html");
+        var css = ReadWebAsset("styles.css");
         var controlsStart = playbackJs.IndexOf("function updateTrackControls(s) {", StringComparison.Ordinal);
         var controlsEnd = playbackJs.IndexOf("function renderTrackSelect(", controlsStart, StringComparison.Ordinal);
         Assert.True(controlsStart >= 0 && controlsEnd > controlsStart);
@@ -31,11 +33,51 @@ public sealed partial class WebAssetRegressionTests
         var controls = playbackJs[controlsStart..controlsEnd];
         AssertContainsAll(
             controls,
+            "const showAudio = audioTracks.length > 1;",
+            "audioGroup.style.display = showAudio ? 'grid' : 'none';",
             "const showSubtitles = subtitleTracks.some((t) => Number(t.id) >= 0);",
-            "subtitleGroup.style.display = showSubtitles ? 'flex' : 'none';",
-            "const showAny = showAudio || showSubtitles || showChapters;",
+            "subtitleGroup.style.display = showSubtitles ? 'grid' : 'none';",
+            "const showAny = showChapters;",
             "document.getElementById('options-card').style.display = showAny ? 'flex' : 'none';");
         Assert.DoesNotContain("showAny || playbackActive", controls, StringComparison.Ordinal);
+
+        var audioCardStart = html.IndexOf("<div class=\"control-title media-control-title\">Audio</div>", StringComparison.Ordinal);
+        var volumeRowStart = html.IndexOf("<span class=\"slider-wrap audio-volume-row\">", StringComparison.Ordinal);
+        var audioGroupStart = html.IndexOf("<div id=\"audio-track-group\"", StringComparison.Ordinal);
+        var subtitleGroupStart = html.IndexOf("<div id=\"subtitle-track-group\"", StringComparison.Ordinal);
+        var equalizerStart = html.IndexOf("<div class=\"eq-reverb-row\">", audioGroupStart, StringComparison.Ordinal);
+        var displayCardStart = html.IndexOf("<div class=\"display-heading-row\">", StringComparison.Ordinal);
+        var optionsCardStart = html.IndexOf("<div id=\"options-card\"", StringComparison.Ordinal);
+        Assert.True(
+            audioCardStart >= 0 &&
+            volumeRowStart > audioCardStart &&
+            volumeRowStart < audioGroupStart &&
+            audioGroupStart > audioCardStart &&
+            subtitleGroupStart > audioGroupStart &&
+            equalizerStart > subtitleGroupStart &&
+            equalizerStart < displayCardStart &&
+            displayCardStart < optionsCardStart);
+        Assert.DoesNotContain("id=\"audio-track-group\"", html[optionsCardStart..], StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"subtitle-track-group\"", html[optionsCardStart..], StringComparison.Ordinal);
+        Assert.Contains("<span class=\"icon-caption\">Volume</span>", html[volumeRowStart..audioGroupStart], StringComparison.Ordinal);
+        Assert.Contains("Audio track</div>", html[audioGroupStart..displayCardStart], StringComparison.Ordinal);
+        AssertContainsAll(
+            html[subtitleGroupStart..equalizerStart],
+            "class=\"audio-setting-icon\"",
+            "<span>Subtitles</span>");
+        AssertContainsAll(
+            html[equalizerStart..displayCardStart],
+            "class=\"eq-select-label audio-setting-label\"",
+            "class=\"audio-setting-icon\"",
+            "<span>Equalizer</span>");
+        AssertContainsAll(
+            css,
+            "#media-controls .audio-volume-row{grid-template-columns:7.5rem minmax(0,1fr) 3rem;gap:.28rem}",
+            "#media-controls .audio-volume-row #volume-icon-btn{width:100%;height:24px;justify-content:flex-start}",
+            ".audio-setting-row{display:grid;grid-template-columns:7.5rem minmax(0,1fr);align-items:center;gap:.28rem;width:100%}",
+            ".audio-setting-label{display:flex;align-items:center;gap:.35rem;white-space:nowrap}",
+            ".audio-setting-icon{width:20px;height:20px;flex:0 0 auto",
+            "#media-controls #eq-select-wrap{display:grid;grid-template-columns:7.5rem minmax(0,1fr);align-items:center;gap:.28rem;width:100%}");
     }
 
     [Fact]
@@ -549,6 +591,114 @@ public sealed partial class WebAssetRegressionTests
         Assert.DoesNotContain("progress.value", localBranch, StringComparison.Ordinal);
         Assert.DoesNotContain("time-label", localBranch, StringComparison.Ordinal);
         Assert.DoesNotContain("player-title", localBranch, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VideoQueueCardOnlyAppearsWhenQueueContainsItems()
+    {
+        var html = ReadWebAsset("index.html");
+        var css = ReadWebAsset("styles.css");
+        var playbackJs = ReadWebAsset("app-playback.js");
+        var methodStart = playbackJs.IndexOf("function updateQueueControls(s)", StringComparison.Ordinal);
+        var methodEnd = playbackJs.IndexOf("\nfunction cardIdFor", methodStart, StringComparison.Ordinal);
+        Assert.True(methodStart >= 0 && methodEnd > methodStart);
+
+        Assert.Contains("id=\"queue-card\" class=\"control-card queue-empty-hidden\"", html, StringComparison.Ordinal);
+        Assert.Contains("#queue-card.queue-empty-hidden{display:none!important}", css, StringComparison.Ordinal);
+        AssertContainsAll(
+            playbackJs[methodStart..methodEnd],
+            "card.classList.toggle('queue-empty-hidden', queue.length === 0);",
+            "if (!queue.length)",
+            "Queue is empty");
+    }
+
+    [Fact]
+    public void VideoDisplayControlsIncludeContrastGammaAndFraming()
+    {
+        var html = ReadWebAsset("index.html");
+        var css = ReadWebAsset("styles.css");
+        var playbackJs = ReadWebAsset("app-playback.js");
+        var coreJs = ReadWebAsset("app-core.js");
+        var displayStart = html.IndexOf("<div class=\"display-heading-row\">", StringComparison.Ordinal);
+        var displayEnd = html.IndexOf("<div id=\"options-card\"", displayStart, StringComparison.Ordinal);
+        Assert.True(displayStart >= 0 && displayEnd > displayStart);
+
+        AssertContainsAll(
+            html[displayStart..displayEnd],
+            "onclick=\"resetDisplayControls()\">Reset</button>",
+            "class=\"control-title media-control-title\">Display</div>",
+            "id=\"contrast\"",
+            "id=\"gamma\"",
+            "aria-label=\"Reset contrast to default\"><svg class=\"control-icon\"",
+            "aria-label=\"Reset gamma to default\"><svg class=\"control-icon\"",
+            "data-framing=\"fit\"",
+            "data-framing=\"fill\"",
+            "data-framing=\"original\"",
+            "class=\"slider-default-dot slider-default-dot-mid\"",
+            "class=\"slider-default-dot slider-default-dot-start\"",
+            "class=\"slider-default-dot slider-default-dot-third\"");
+        var displayControls = html[displayStart..displayEnd];
+        Assert.Equal(6, displayControls.Split("class=\"slider-default-dot", StringSplitOptions.None).Length - 1);
+        Assert.DoesNotContain("mid-marker", displayControls, StringComparison.Ordinal);
+        Assert.True(
+            displayControls.IndexOf("display-framing-row", StringComparison.Ordinal) <
+            displayControls.IndexOf("id=\"brightness\"", StringComparison.Ordinal));
+        var brightnessIndex = displayControls.IndexOf("id=\"brightness\"", StringComparison.Ordinal);
+        var contrastIndex = displayControls.IndexOf("id=\"contrast\"", StringComparison.Ordinal);
+        var gammaIndex = displayControls.IndexOf("id=\"gamma\"", StringComparison.Ordinal);
+        var sharpnessIndex = displayControls.IndexOf("id=\"sharpness\"", StringComparison.Ordinal);
+        Assert.True(brightnessIndex < contrastIndex && contrastIndex < gammaIndex && gammaIndex < sharpnessIndex);
+        Assert.True(
+            gammaIndex <
+            displayControls.IndexOf("id=\"zoom\"", StringComparison.Ordinal));
+        AssertContainsAll(
+            css,
+            ".media-control-title{font-size:.82rem}",
+            ".display-slider-wrap{grid-template-columns:7.5rem minmax(0,1fr) 3rem;gap:.28rem;height:30px;min-height:30px}",
+            "#media-controls .display-slider-wrap .display-icon-btn{height:24px}",
+            "#media-controls .display-slider-wrap input[type=range]{height:24px;min-height:24px}",
+            ".zoom-slider-wrap{width:100%;margin-top:0}",
+            ".display-framing-row{display:flex",
+            "#media-controls .display-slider-wrap>span[id$=\"-label\"]{display:block;width:100%;min-width:0;text-align:left",
+            ".range-shell{position:relative;display:flex;align-items:center;width:100%;isolation:isolate}",
+            ".slider-default-dot{position:absolute;top:50%;width:7px;height:7px;border-radius:50%;background:#fff;mix-blend-mode:difference",
+            ".slider-default-dot-start{left:8px}",
+            ".slider-default-dot-mid{left:50%}",
+            ".slider-default-dot-third{left:calc(33.333% + 2.667px)}",
+            "@media (pointer:coarse){",
+            "#media-controls .display-slider-wrap{height:34px;min-height:34px}",
+            "#media-controls .display-slider-wrap input[type=range]{height:34px;min-height:34px}",
+            "body.phone-remote-only .display-slider-wrap{grid-template-columns:6.25rem minmax(0,1fr) 3rem}",
+            "body.phone-remote-only .framing-option{min-height:34px");
+        AssertContainsAll(
+            playbackJs,
+            "async function resetDisplayControls()",
+            "async function setContrast(value)",
+            "async function setGamma(value)",
+            "async function setVideoFraming(value)",
+            "'/api/contrast?value='",
+            "'/api/gamma?value='",
+            "'/api/framing?value='");
+        AssertContainsAll(
+            coreJs,
+            "contrastPendingUntil",
+            "gammaPendingUntil",
+            "syncVideoFramingButtons(s.videoFraming || 'fit')");
+    }
+
+    [Fact]
+    public void AppliedPlaybackProfileUsesAnAccentBorder()
+    {
+        var css = ReadWebAsset("styles.css");
+
+        Assert.Contains(
+            ".profile-btn.active{background:var(--player-chip-bg",
+            css,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            ".profile-btn.active{background:var(--player-chip-bg,#22263b);border-color:var(--player-accent",
+            css,
+            StringComparison.Ordinal);
     }
 
     [Fact]

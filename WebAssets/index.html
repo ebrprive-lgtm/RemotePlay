@@ -410,17 +410,25 @@
             </div>
             <div id="media-controls">
               <div class="control-card">
-                <div class="control-title">Audio</div>
-                <span class="slider-wrap">
-                  <button id="volume-icon-btn" class="icon-btn" type="button" onclick="toggleVolumeMute()" aria-label="Toggle volume mute"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 4V5L7 9H3zm13.5 3c0-1.8-1-3.3-2.5-4.1v8.2c1.5-.8 2.5-2.3 2.5-4.1zm-2.5-8.7v2.1c2.9 1 5 3.6 5 6.6s-2.1 5.6-5 6.6v2.1c4-1.1 7-4.7 7-8.7s-3-7.6-7-8.7z"/><path class="icon-strike" d="M3 21L21 3"/></svg></button>
+                <div class="control-title media-control-title">Audio</div>
+                <span class="slider-wrap audio-volume-row">
+                  <button id="volume-icon-btn" class="icon-btn display-icon-btn" type="button" onclick="toggleVolumeMute()" aria-label="Toggle volume mute"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 4V5L7 9H3zm13.5 3c0-1.8-1-3.3-2.5-4.1v8.2c1.5-.8 2.5-2.3 2.5-4.1zm-2.5-8.7v2.1c2.9 1 5 3.6 5 6.6s-2.1 5.6-5 6.6v2.1c4-1.1 7-4.7 7-8.7s-3-7.6-7-8.7z"/><path class="icon-strike" d="M3 21L21 3"/></svg><span class="icon-caption">Volume</span></button>
                   <input id="video-combined-vol" type="range" min="0" max="1.3" step="0.01" value="1"
                          class="combined-vol-slider"
                          oninput="setVideoCombinedSlider(this.value)" onchange="setVideoCombinedSlider(this.value)" aria-label="Volume / boost"/>
                   <span id="volume-label">100%</span>
                 </span>
+                <div id="audio-track-group" class="track-group audio-setting-row" style="display:none">
+                  <div class="track-group-label audio-setting-label">Audio track</div>
+                  <select id="audio-track-select" class="track-select" onchange="setAudioTrack(this.value)" aria-label="Audio track"></select>
+                </div>
+                <div id="subtitle-track-group" class="track-group audio-setting-row" style="display:none">
+                  <div class="track-group-label audio-setting-label"><svg class="audio-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M7 10h4M13 10h4M7 14h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Subtitles</span></div>
+                  <select id="subtitle-track-select" class="track-select" onchange="setSubtitleTrack(this.value)" aria-label="Subtitles"></select>
+                </div>
                 <div class="eq-reverb-row">
                   <div id="eq-select-wrap" class="eq-select-wrap" style="display:none">
-                    <label class="eq-select-label" for="eq-select">EQ</label>
+                    <label class="eq-select-label audio-setting-label" for="eq-select"><svg class="audio-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14M12 5v14M19 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="5" cy="10" r="2" fill="currentColor"/><circle cx="12" cy="15" r="2" fill="currentColor"/><circle cx="19" cy="8" r="2" fill="currentColor"/></svg><span>Equalizer</span></label>
                     <div class="eq-select-inner">
                        <select id="eq-select" class="track-select" onchange="setEqPreset(+this.value)" aria-label="Equalizer preset"></select>
                        <canvas id="eq-sparkline" class="eq-sparkline" width="52" height="22" aria-hidden="true"></canvas>
@@ -429,29 +437,42 @@
                 </div>
               </div>
               <div class="control-card">
-                <div class="control-title">Display</div>
-                <div class="slider-wrap display-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetBrightnessMid()" aria-label="Reset brightness to midpoint"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a7.5 7.5 0 1 0 0 15V4.5zm0-2v2-2zm0 19v-2 2zm9.5-9.5h-2 2zm-19 0h2-2zm16.4-6.4-1.4 1.4 1.4-1.4zM5.1 18.9l1.4-1.4-1.4 1.4zm13.8 0-1.4-1.4 1.4 1.4zM5.1 5.1l1.4 1.4-1.4-1.4z"/></svg><span class="icon-caption">Brightness</span></button><span class="range-shell"><input id="brightness" type="range" min="0.2" max="0.8" value="0.5" step="0.01" oninput="setBrightness(this.value)" onchange="setBrightness(this.value)"/><span class="mid-marker mid-marker-bottom" aria-hidden="true"></span></span><span id="brightness-label">50%</span></div>
-                <div class="slider-wrap display-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetSharpnessDefault()" aria-label="Reset sharpening to default"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.9 5.9L21 11l-4.5 4.3 1.1 6.2L12 18.5 6.4 21.5l1.1-6.2L3 11l6.1-2.1L12 3z"/></svg><span class="icon-caption">Sharpness</span></button><span class="range-shell"><input id="sharpness" type="range" min="0" max="1" value="0" step="0.01" onpointerdown="onSharpnessPointerDown()" onpointerup="onSharpnessPointerUp()" onpointercancel="onSharpnessPointerUp()" oninput="setSharpnessPreview(this.value)" onchange="setSharpness(this.value)"/></span><span id="sharpness-label">0%</span></div>
-                <div class="slider-wrap display-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetSaturationMid()" aria-label="Reset saturation to midpoint"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.2L19 8v8l-7 3.8L5 16V8l7-3.8z"/></svg><span class="icon-caption">Saturation</span></button><span class="range-shell"><input id="saturation" type="range" min="0" max="2" value="1" step="0.01" oninput="setSaturation(this.value)" onchange="setSaturation(this.value)"/></span><span id="saturation-label">100%</span></div>
-                <div class="slider-wrap display-slider-wrap zoom-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetZoomDefault()" aria-label="Reset zoom to default"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a6 6 0 1 0 3.78 10.66l4.28 4.28 1.41-1.41-4.28-4.28A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/><path d="M10 7v6M7 10h6"/></svg><span class="icon-caption">Zoom</span></button><span class="range-shell"><input id="zoom" type="range" min="0.5" max="2" value="1" step="0.01" onpointerdown="onZoomPointerDown()" onpointerup="onZoomPointerUp()" onpointercancel="onZoomPointerUp()" oninput="setZoomPreview(this.value)" onchange="commitZoom(this.value)"/><span class="mid-marker mid-marker-bottom zoom-default-marker" aria-hidden="true"></span></span><span id="zoom-label">100%</span></div>
+                <div class="display-heading-row">
+                  <div class="control-title media-control-title">Display</div>
+                  <button class="display-reset-btn" type="button" onclick="resetDisplayControls()">Reset</button>
+                </div>
+                <div class="display-framing-row">
+                  <span class="display-framing-label">Aspect / framing</span>
+                  <div class="framing-options" role="group" aria-label="Video framing">
+                    <button class="framing-option active" type="button" data-framing="fit" onclick="setVideoFraming('fit')" aria-pressed="true">Fit</button>
+                    <button class="framing-option" type="button" data-framing="fill" onclick="setVideoFraming('fill')" aria-pressed="false">Fill</button>
+                    <button class="framing-option" type="button" data-framing="original" onclick="setVideoFraming('original')" aria-pressed="false">Original</button>
+                  </div>
+                </div>
+                <div class="slider-wrap display-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetBrightnessMid()" aria-label="Reset brightness to midpoint"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a7.5 7.5 0 1 0 0 15V4.5zm0-2v2-2zm0 19v-2 2zm9.5-9.5h-2 2zm-19 0h2-2zm16.4-6.4-1.4 1.4 1.4-1.4zM5.1 18.9l1.4-1.4-1.4 1.4zm13.8 0-1.4-1.4 1.4 1.4zM5.1 5.1l1.4 1.4-1.4-1.4z"/></svg><span class="icon-caption">Brightness</span></button><span class="range-shell"><input id="brightness" type="range" min="0.2" max="0.8" value="0.5" step="0.01" oninput="setBrightness(this.value)" onchange="setBrightness(this.value)"/><span class="slider-default-dot slider-default-dot-mid" aria-hidden="true"></span></span><span id="brightness-label">50%</span></div>
+                <div class="slider-wrap display-slider-wrap">
+                  <button class="icon-btn display-icon-btn" type="button" onclick="resetContrastDefault()" aria-label="Reset contrast to default"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 0 0 18z"/><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/></svg><span class="icon-caption">Contrast</span></button>
+                  <span class="range-shell"><input id="contrast" type="range" min="0.5" max="1.5" value="1" step="0.01" oninput="setContrast(this.value)" onchange="setContrast(this.value)"/><span class="slider-default-dot slider-default-dot-mid" aria-hidden="true"></span></span>
+                  <span id="contrast-label">100%</span>
+                </div>
+                <div class="slider-wrap display-slider-wrap">
+                  <button class="icon-btn display-icon-btn" type="button" onclick="resetGammaDefault()" aria-label="Reset gamma to default"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M5 19V5m2 13c2 0 3-1 4-4s2-4 5-4h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="icon-caption">Gamma</span></button>
+                  <span class="range-shell"><input id="gamma" type="range" min="0.5" max="1.5" value="1" step="0.01" oninput="setGamma(this.value)" onchange="setGamma(this.value)"/><span class="slider-default-dot slider-default-dot-mid" aria-hidden="true"></span></span>
+                  <span id="gamma-label">100%</span>
+                </div>
+                <div class="slider-wrap display-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetSharpnessDefault()" aria-label="Reset sharpening to default"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.9 5.9L21 11l-4.5 4.3 1.1 6.2L12 18.5 6.4 21.5l1.1-6.2L3 11l6.1-2.1L12 3z"/></svg><span class="icon-caption">Sharpness</span></button><span class="range-shell"><input id="sharpness" type="range" min="0" max="1" value="0" step="0.01" onpointerdown="onSharpnessPointerDown()" onpointerup="onSharpnessPointerUp()" onpointercancel="onSharpnessPointerUp()" oninput="setSharpnessPreview(this.value)" onchange="setSharpness(this.value)"/><span class="slider-default-dot slider-default-dot-start" aria-hidden="true"></span></span><span id="sharpness-label">0%</span></div>
+                <div class="slider-wrap display-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetSaturationMid()" aria-label="Reset saturation to midpoint"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.2L19 8v8l-7 3.8L5 16V8l7-3.8z"/></svg><span class="icon-caption">Saturation</span></button><span class="range-shell"><input id="saturation" type="range" min="0" max="2" value="1" step="0.01" oninput="setSaturation(this.value)" onchange="setSaturation(this.value)"/><span class="slider-default-dot slider-default-dot-mid" aria-hidden="true"></span></span><span id="saturation-label">100%</span></div>
+                <div class="slider-wrap display-slider-wrap zoom-slider-wrap"><button class="icon-btn display-icon-btn" type="button" onclick="resetZoomDefault()" aria-label="Reset zoom to default"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a6 6 0 1 0 3.78 10.66l4.28 4.28 1.41-1.41-4.28-4.28A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/><path d="M10 7v6M7 10h6"/></svg><span class="icon-caption">Zoom</span></button><span class="range-shell"><input id="zoom" type="range" min="0.5" max="2" value="1" step="0.01" onpointerdown="onZoomPointerDown()" onpointerup="onZoomPointerUp()" onpointercancel="onZoomPointerUp()" oninput="setZoomPreview(this.value)" onchange="commitZoom(this.value)"/><span class="slider-default-dot slider-default-dot-third" aria-hidden="true"></span></span><span id="zoom-label">100%</span></div>
               </div>
               <div id="options-card" class="control-card" style="display:none">
                 <div id="track-controls" class="track-select-row" style="display:none">
-                  <div id="audio-track-group" class="track-group" style="display:none">
-                    <div class="track-group-label">Audio</div>
-                    <select id="audio-track-select" class="track-select" onchange="setAudioTrack(this.value)" aria-label="Audio"></select>
-                  </div>
-                  <div id="subtitle-track-group" class="track-group" style="display:none">
-                    <div class="track-group-label">Subtitles</div>
-                    <select id="subtitle-track-select" class="track-select" onchange="setSubtitleTrack(this.value)" aria-label="Subtitles"></select>
-                  </div>
                   <div id="chapter-track-group" class="track-group" style="display:none">
                     <div class="track-group-label">Chapters</div>
                     <select id="chapter-track-select" class="track-select" onchange="setChapter(this.value)" aria-label="Chapters"></select>
                   </div>
                 </div>
               </div>
-              <div id="queue-card" class="control-card">
+              <div id="queue-card" class="control-card queue-empty-hidden">
                 <div class="control-title">Queue</div>
                 <div id="queue-list" class="queue-list"><div class="queue-empty">Queue is empty</div></div>
                 <div class="control-actions"><button class="btn btn-dim" onclick="clearQueue()">Clear queue</button></div>

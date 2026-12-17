@@ -396,8 +396,11 @@ internal sealed record RecentPlaybackItem(string FilePath, double PositionSecond
 internal sealed record MoviePlaybackPreferences
 {
     public double Brightness { get; init; } = 0.5;
+    public double Contrast { get; init; } = 1;
+    public double Gamma { get; init; } = 1;
     public double Sharpness { get; init; }
     public double Saturation { get; init; } = 1;
     public double Zoom { get; init; } = 1;
+    public string VideoFraming { get; init; } = "fit";
     public bool ForceSwAudio { get; init; } = false;
 }

@@ -22,6 +22,8 @@
 
   <ItemGroup>
     <Compile Include="..\Helpers\VideoAdjustmentMapper.cs" Link="Helpers\VideoAdjustmentMapper.cs" />
+    <Compile Include="..\Helpers\VideoFramingMapper.cs" Link="Helpers\VideoFramingMapper.cs" />
+    <Compile Include="..\Helpers\VideoSharpnessMapper.cs" Link="Helpers\VideoSharpnessMapper.cs" />
   </ItemGroup>
 
 </Project>

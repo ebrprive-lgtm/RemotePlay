@@ -102,9 +102,12 @@ internal sealed partial class WebServer
             title = s.Title ?? string.Empty,
             volume = Math.Round(s.Volume, 2),
             brightness = Math.Round(s.Brightness, 2),
+            contrast = Math.Round(s.Contrast, 2),
+            gamma = Math.Round(s.Gamma, 2),
             sharpness = Math.Round(s.Sharpness, 2),
             saturation = Math.Round(s.Saturation, 2),
             zoom = Math.Round(s.Zoom, 2),
+            videoFraming = s.VideoFraming,
             audioBoost = Math.Round(s.AudioBoost, 2),
             playbackSpeed = Math.Round(s.PlaybackSpeed, 2),
             isMuted = s.IsMuted,
@@ -267,6 +270,34 @@ internal sealed partial class WebServer
         }
     }
 
+    private void HandleContrast(HttpListenerContext ctx)
+    {
+        var valueParam = ctx.Request.QueryString["value"];
+        if (MediaControlValueParser.TryParseClampedDouble(valueParam, 0.5, 1.5, out var contrast))
+        {
+            _callbacks.SetContrast(contrast);
+            TrySendResponse(ctx, 200, "text/plain", "OK");
+        }
+        else
+        {
+            TrySendResponse(ctx, 400, "text/plain", "Bad contrast");
+        }
+    }
+
+    private void HandleGamma(HttpListenerContext ctx)
+    {
+        var valueParam = ctx.Request.QueryString["value"];
+        if (MediaControlValueParser.TryParseClampedDouble(valueParam, 0.5, 1.5, out var gamma))
+        {
+            _callbacks.SetGamma(gamma);
+            TrySendResponse(ctx, 200, "text/plain", "OK");
+        }
+        else
+        {
+            TrySendResponse(ctx, 400, "text/plain", "Bad gamma");
+        }
+    }
+
     private void HandleSaturation(HttpListenerContext ctx)
     {
         var valueParam = ctx.Request.QueryString["value"];
@@ -292,6 +323,20 @@ internal sealed partial class WebServer
         else
         {
             TrySendResponse(ctx, 400, "text/plain", "Bad zoom");
+        }
+    }
+
+    private void HandleVideoFraming(HttpListenerContext ctx)
+    {
+        var valueParam = ctx.Request.QueryString["value"];
+        if (RemotePlay.Helpers.VideoFramingMapper.TryNormalize(valueParam, out var videoFraming))
+        {
+            _callbacks.SetVideoFraming(videoFraming);
+            TrySendResponse(ctx, 200, "text/plain", "OK");
+        }
+        else
+        {
+            TrySendResponse(ctx, 400, "text/plain", "Bad video framing");
         }
     }
 
